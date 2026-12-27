@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="white">#FFFFFFFF</color>
+
+    <!--
+      语义色：供布局与代码统一引用，values-night/colors.xml 提供深色覆盖。
+      日间值与原硬编码值逐一对应，不改变既有浅色视觉。
+    -->
+    <color name="page_background">#ffffff</color>
+    <color name="surface_card">#ffffff</color>
+    <color name="surface_raised">#f7f8f9</color>
+    <color name="surface_raised_soft">#fafbfd</color>
+    <color name="text_primary">#cc000000</color>
+    <color name="text_tertiary">#66000000</color>
+    <color name="text_emphasis">#000000</color>
+    <color name="text_placeholder">#dbdbdb</color>
+    <color name="text_disabled_gray">#c8c8c8</color>
+    <color name="footer_text_color">#bcbcbc</color>
+    <color name="divider_soft">#e9e9e9</color>
+    <color name="input_border">#e2e2e2</color>
+    <color name="playing_red">#e64040</color>
+    <color name="highlight_red">#c14352</color>
+    <color name="panel_action_text">#4a69b3</color>
+    <color name="panel_item_text">#4f5050</color>
+    <color name="playing_title_text">#6b6b6f</color>
+    <color name="playing_subtitle_text">#88333333</color>
+    <color name="playing_time_text">#737272</color>
+    <color name="title_bar_background">#ffffff</color>
+    <color name="quickbar_grid_background">#eaeaea</color>
+    <!-- 在线（网易云）页：分组条、胶囊页签、推荐卡 -->
+    <color name="online_surface">#ffffff</color>
+    <color name="online_section_bar">#f1f1f1</color>
+    <color name="online_section_text">#3c3c3c</color>
+    <color name="online_section_action">#8a8a8a</color>
+    <color name="online_pill_selected">#fbe6e5</color>
+    <color name="online_pill_text">#4a4a4a</color>
+    <color name="online_feature_card">#fff4f4</color>
+    <color name="online_feature_text">#2b2b2b</color>
+    <color name="online_feature_sub">#9a9a9a</color>
+</resources>
