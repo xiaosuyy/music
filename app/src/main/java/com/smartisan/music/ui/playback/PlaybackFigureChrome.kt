@@ -666,6 +666,7 @@ internal fun PlaybackFigureProgress(
     positionMs: Long,
     centerLabel: String,
     onSeek: (Long) -> Unit,
+    onCenterLabelClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var dragFraction by remember { mutableFloatStateOf(-1f) }
@@ -742,7 +743,18 @@ internal fun PlaybackFigureProgress(
             )
             BasicText(
                 centerLabel,
-                Modifier.weight(1f),
+                Modifier.weight(1f).then(
+                    if (onCenterLabelClick != null) {
+                        Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.Button,
+                            onClick = smartisanClick(onCenterLabelClick),
+                        ).padding(horizontal = 12.dp, vertical = 4.dp)
+                    } else {
+                        Modifier
+                    },
+                ),
                 style =
                     TextStyle(
                         fontSize = 11.sp,

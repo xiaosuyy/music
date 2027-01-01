@@ -2,21 +2,44 @@ package com.smartisan.music.data.settings
 
 import android.content.Context
 
-/** 原生网易音质档位（song/url/v1 的 level）。 */
-enum class NativeQuality(val level: String, val label: String, val lxQuality: String) {
-    Standard("standard", "标准", "128k"),
-    Exhigh("exhigh", "极高", "320k"),
-    Lossless("lossless", "无损", "flac"),
+/**
+ * 原生音质档位（song/url/v1 的 level）。
+ * [english] / [subtitle] / [badge] 只作档位窗口展示，badge 是该档
+ * 官方所需会员等级（截图口径），不代表当前账号已开通。
+ */
+enum class NativeQuality(
+    val level: String,
+    val label: String,
+    val lxQuality: String,
+    val english: String,
+    val subtitle: String,
+    val badge: String?,
+) {
+    Standard("standard", "标准", "128k", "Standard", "128kbps", null),
+    Higher("higher", "较高", "320k", "Higher", "192kbps", null),
+    Exhigh("exhigh", "极高", "320k", "HQ", "320kbps", null),
+    Lossless("lossless", "无损", "flac", "SQ", "高保真无损音质，最高48kHz/16bit", "VIP"),
+    Hires("hires", "Hi-Res", "hires", "Hi-Res", "高解析度无损，最高192kHz/24bit", "VIP"),
+    JyEffect("jyeffect", "高清臻音", "atmos_plus", "Spatial Audio", "高频细节还原与清晰沉浸感，96kHz/24bit", "VIP"),
+    Vivid("vivid", "臻音全景声", "atmos_plus", "Audio Vivid", "沉浸三维空间音频，最高7.1.4声道", "SVIP"),
+    Dolby("dolby", "杜比全景声", "atmos", "Dolby Atmos", "沉浸式空间音频，最高7.1.4声道", "SVIP"),
+    JyMaster("jymaster", "超清母带", "master", "Master", "极致细节 192kHz/24bit", "SVIP"),
+    Sky("sky", "沉浸环绕声", "atmos", "Surround Audio", "环绕音感 最高5.1声道", "SVIP"),
     ;
 
     companion object {
         fun fromPreference(value: String?): NativeQuality =
             entries.firstOrNull { it.level == value } ?: Exhigh
+
+        fun fromLevel(value: String?): NativeQuality? =
+            entries.firstOrNull { it.level == value?.lowercase() }
     }
 }
 
 data class AudioSourceSettings(
     val quality: NativeQuality = NativeQuality.Exhigh,
+    /** LX 档位偏好（播放页选 LX 档时写入；null 时按原生档映射）。 */
+    val preferredLxQuality: String? = null,
     /** 自动换源兜底：开才允许跨平台搜索并把歌名/歌手发给脚本与第三方搜索。 */
     val autoFallback: Boolean = true,
     /** 当前同时启用的 LX 脚本 id（按启用顺序；可多个同时竞速）。 */
@@ -43,6 +66,8 @@ class AudioSourceSettingsStore(context: Context) {
     fun current(): AudioSourceSettings =
         AudioSourceSettings(
             quality = NativeQuality.fromPreference(preferences.getString(QualityKey, null)),
+            preferredLxQuality = preferences.getString(LxQualityKey, null)
+                ?.takeIf { it.isNotBlank() },
             autoFallback = true, // 恒开（ro 定：无开关）
             enabledScriptIds = readEnabledScriptIds(),
             localFirst = true, // 恒开（ro 定：无开关）
@@ -52,8 +77,18 @@ class AudioSourceSettingsStore(context: Context) {
             metingBeforeLx = preferences.getBoolean(MetingBeforeLxKey, false),
         )
 
-    fun setQuality(quality: NativeQuality) {
-        preferences.edit().putString(QualityKey, quality.level).apply()
+    fun setQuality(quality: NativeQuality, clearLxQuality: Boolean = true) {
+        preferences.edit().apply {
+            putString(QualityKey, quality.level)
+            if (clearLxQuality) remove(LxQualityKey)
+        }.apply()
+    }
+
+    fun setPreferredLxQuality(quality: String?) {
+        preferences.edit().apply {
+            if (quality.isNullOrBlank()) remove(LxQualityKey)
+            else putString(LxQualityKey, quality)
+        }.apply()
     }
 
     fun setAutoFallback(enabled: Boolean) {
@@ -114,6 +149,7 @@ class AudioSourceSettingsStore(context: Context) {
     private companion object {
         const val PreferencesName = "audio_source_settings"
         const val QualityKey = "native_quality"
+        const val LxQualityKey = "preferred_lx_quality"
         const val AutoFallbackKey = "auto_fallback"
         const val EnabledScriptKey = "enabled_lx_script"
         const val EnabledScriptsKey = "enabled_lx_scripts"

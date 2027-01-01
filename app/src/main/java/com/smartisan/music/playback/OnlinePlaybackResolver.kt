@@ -41,10 +41,35 @@ import kotlinx.coroutines.flow.StateFlow
  */
 internal object OnlinePlaybackResolver {
 
+    /** 当前实际播放源种类（音质窗口只列该源真实提供的档位）。 */
+    enum class SourceKind { Native, Lx, Meting, Local }
+
+    data class SourceInfo(
+        val kind: SourceKind,
+        /** 实际档位 id：原生 level / LX quality / 本地格式。 */
+        val qualityId: String?,
+        val scriptId: String? = null,
+        val source: String? = null,
+        /** LX 获胜 lane 的 musicInfo，选档时原样重取链。 */
+        val musicInfo: Map<String, Any?>? = null,
+        val crossSource: Boolean = false,
+    )
+
     data class Resolved(
         val url: String,
         val headers: Map<String, String> = emptyMap(),
         val origin: String,
+        val sourceInfo: SourceInfo? = null,
+    )
+
+    /** 播放页选档的一次性强制解析：只走指定源/档，失败抛错不降档冒充。 */
+    data class QualitySwitch(
+        val kind: SourceKind,
+        val qualityId: String,
+        val scriptId: String? = null,
+        val source: String? = null,
+        val musicInfo: Map<String, Any?>? = null,
+        val crossSource: Boolean = false,
     )
 
     private data class CacheEntry(val resolved: Resolved, val expiresAtMs: Long)
@@ -70,9 +95,82 @@ internal object OnlinePlaybackResolver {
     /** 渠道歌曲 mediaId → 实际解析来源/音质标签（播放页用）。 */
     val channelOrigins: StateFlow<Map<String, String>> = channelOriginsState
 
+    private val sourceInfosState = MutableStateFlow<Map<Long, SourceInfo>>(emptyMap())
+    val sourceInfos: StateFlow<Map<Long, SourceInfo>> = sourceInfosState
+
+    private val channelSourceInfosState =
+        MutableStateFlow<Map<String, SourceInfo>>(emptyMap())
+    val channelSourceInfos: StateFlow<Map<String, SourceInfo>> = channelSourceInfosState
+
+    private val pendingOnlineSwitch = ConcurrentHashMap<Long, QualitySwitch>()
+    private val pendingChannelSwitch = ConcurrentHashMap<String, QualitySwitch>()
+
+    fun requestOnlineQualitySwitch(songId: Long, switch: QualitySwitch) {
+        pendingOnlineSwitch[songId] = switch
+    }
+
+    fun requestChannelQualitySwitch(mediaId: String, switch: QualitySwitch) {
+        pendingChannelSwitch[mediaId] = switch
+    }
+
     private fun recordOrigin(songId: Long, origin: String) {
         // 并发下载/播放同时写时用 update 原子合并，不丢更新。
         originsState.update { it + (songId to origin) }
+    }
+
+    private fun recordResolved(songId: Long, resolved: Resolved) {
+        recordOrigin(songId, resolved.origin)
+        resolved.sourceInfo?.let { info ->
+            sourceInfosState.update { it + (songId to info) }
+        }
+    }
+
+    private fun recordChannelResolved(mediaId: String, resolved: Resolved) {
+        channelOriginsState.update { it + (mediaId to resolved.origin) }
+        resolved.sourceInfo?.let { info ->
+            channelSourceInfosState.update { it + (mediaId to info) }
+        }
+    }
+
+    /**
+     * 原生档位探测：逐档真实请求 song/url/v1，只认回了完整地址且
+     * 返回 level 与请求一致的档（降档/试听不算该档可用）。
+     * 同步网络，调用方放 IO 线程。
+     */
+    fun probeNativeQualities(
+        songId: Long,
+    ): List<com.smartisan.music.data.settings.NativeQuality> {
+        val levels = com.smartisan.music.data.settings.NativeQuality.entries
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(5) { task ->
+            Thread(task, "native-quality-probe").apply { isDaemon = true }
+        }
+        return try {
+            val futures = levels.map { quality ->
+                executor.submit(java.util.concurrent.Callable {
+                    val result = runCatching {
+                        NeteaseApi.songUrlV1(songId, quality.level)
+                    }.getOrNull()
+                    quality.takeIf {
+                        result?.url != null && !result.isTrial &&
+                            result.level.lowercase() == quality.level
+                    }
+                })
+            }
+            futures.mapNotNull { runCatching { it.get() }.getOrNull() }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    /** 已启用脚本中指定脚本/渠道实际声明的 LX 档位；脚本缺失返回空。IO 线程调用。 */
+    fun declaredLxQualities(context: Context, scriptId: String, source: String): List<String> {
+        val store = LxScriptStore(context)
+        val info = store.list().firstOrNull { it.id == scriptId } ?: return emptyList()
+        val scriptSource = store.source(scriptId) ?: return emptyList()
+        return runCatching {
+            LxRuntime.session(scriptId, scriptSource, info.metadata, source)
+                .declaredQualities(source)
+        }.getOrDefault(emptyList())
     }
 
     /** 最近一次失败原因（给 UI toast 用，区分哪一环失败）。 */
@@ -110,17 +208,26 @@ internal object OnlinePlaybackResolver {
         val settings = AudioSourceSettingsStore(context).current()
         val accountKey = if (NeteaseRepository.session.value.loggedIn) "in" else "out"
         val cacheKey =
-            "$songId|${settings.quality.level}|$accountKey|${settings.enabledScriptIds.joinToString(",")}|${settings.localFirst}" +
+            "$songId|${settings.quality.level}|${settings.preferredLxQuality.orEmpty()}|$accountKey|${settings.enabledScriptIds.joinToString(",")}|${settings.localFirst}" +
                 "|${settings.metingEnabled}|${settings.metingEndpoint}|${settings.metingBeforeLx}"
-        cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
-            recordOrigin(songId, it.resolved.origin)
-            return it.resolved
+        if (!pendingOnlineSwitch.containsKey(songId)) {
+            cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
+                recordResolved(songId, it.resolved)
+                return it.resolved
+            }
         }
         val lock = resolveLocks.computeIfAbsent(cacheKey) { Any() }
         return synchronized(lock) {
-            cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
-                recordOrigin(songId, it.resolved.origin)
-                return@synchronized it.resolved
+            val switch = pendingOnlineSwitch.remove(songId)
+            if (switch == null) {
+                cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
+                    recordResolved(songId, it.resolved)
+                    return@synchronized it.resolved
+                }
+            } else {
+                val resolved = resolveQualitySwitch(context, songId, item, switch)
+                recordResolved(songId, resolved)
+                return@synchronized remember(cacheKey, resolved, LxCacheTtlMs)
             }
             val deadlineMs = System.currentTimeMillis() + ResolveDeadlineMs
             val reasons = mutableListOf<String>()
@@ -134,7 +241,7 @@ internal object OnlinePlaybackResolver {
                         }
                         .getOrNull()
                 if (local != null) {
-                    recordOrigin(songId, local.origin)
+                    recordResolved(songId, local)
                     return@synchronized remember(cacheKey, local, LxCacheTtlMs)
                 }
             }
@@ -169,8 +276,14 @@ internal object OnlinePlaybackResolver {
                                             type = result.type,
                                             isTrial = false,
                                         ),
+                                    sourceInfo = SourceInfo(
+                                        kind = SourceKind.Native,
+                                        qualityId = result.level.lowercase()
+                                            .takeIf { it.isNotBlank() }
+                                            ?: settings.quality.level,
+                                    ),
                                 )
-                            recordOrigin(songId, resolved.origin)
+                            recordResolved(songId, resolved)
                             return@synchronized remember(cacheKey, resolved, ttlMs)
                         }
                         result.isTrial -> {
@@ -228,7 +341,11 @@ internal object OnlinePlaybackResolver {
                     localReasons += "Meting 返回$placeholder"
                     return null to localReasons
                 }
-                return Resolved(url, origin = settings.quality.label) to localReasons
+                return Resolved(
+                    url,
+                    origin = settings.quality.label,
+                    sourceInfo = SourceInfo(SourceKind.Meting, settings.quality.level),
+                ) to localReasons
             }
             fun tryLx(
                 script: com.smartisan.music.data.lx.LxScriptInfo,
@@ -243,7 +360,7 @@ internal object OnlinePlaybackResolver {
                 val lxResult =
                     runCatching {
                             resolveViaLx(context, script.id, songId, item, settings.autoFallback,
-                                settings.quality.lxQuality, deadlineMs)
+                                (settings.preferredLxQuality ?: settings.quality.lxQuality), deadlineMs)
                         }
                         .onFailure {
                             localReasons += "$label 失败：${it.message ?: "未知错误"}"
@@ -324,7 +441,7 @@ internal object OnlinePlaybackResolver {
                     val resolved = outcome.first
                     if (resolved != null) {
                         futures.forEach { it.cancel(true) }
-                        recordOrigin(songId, resolved.origin)
+                        recordResolved(songId, resolved)
                         return@synchronized remember(cacheKey, resolved, LxCacheTtlMs)
                     }
                 }
@@ -351,6 +468,86 @@ internal object OnlinePlaybackResolver {
             failures[songId] = reason
             throw IOException(reason)
         }
+    }
+
+
+    /** 选档强制解析（在线）：只走指定源/档，拿不到抛错，绝不降档冒充。 */
+    private fun resolveQualitySwitch(
+        context: Context,
+        songId: Long,
+        item: MediaItem?,
+        switch: QualitySwitch,
+    ): Resolved {
+        return when (switch.kind) {
+            SourceKind.Native -> {
+                val result = NeteaseApi.songUrlV1(songId, switch.qualityId)
+                val url = result.url
+                if (url == null || result.isTrial ||
+                    result.level.lowercase() != switch.qualityId.lowercase()
+                ) {
+                    throw IOException("该音质档位当前不可用")
+                }
+                Resolved(
+                    url,
+                    origin = nativeOriginLabel(
+                        result.level, result.bitrate, result.type, isTrial = false,
+                    ),
+                    sourceInfo = SourceInfo(SourceKind.Native, switch.qualityId.lowercase()),
+                )
+            }
+            SourceKind.Lx -> {
+                val scriptId = switch.scriptId ?: throw IOException("播放源信息已失效")
+                val source = switch.source ?: throw IOException("播放源信息已失效")
+                val store = LxScriptStore(context)
+                val info = store.list().firstOrNull { it.id == scriptId }
+                    ?: throw IOException("脚本已不存在")
+                val scriptSource = store.source(scriptId)
+                    ?: throw IOException("脚本文件缺失")
+                val runtime = LxRuntime.session(scriptId, scriptSource, info.metadata, source)
+                val musicInfo = switch.musicInfo ?: CrossPlatformSearch.baseMusicInfo(
+                    source,
+                    songId.toString(),
+                    item?.mediaMetadata?.title?.toString().orEmpty(),
+                    item?.mediaMetadata?.artist?.toString().orEmpty(),
+                    item?.mediaMetadata?.durationMs ?: 0L,
+                )
+                val resolved = callMusicUrl(
+                    scriptId, runtime, source, switch.qualityId, musicInfo,
+                    item?.mediaMetadata?.durationMs ?: 0L,
+                    crossSource = switch.crossSource,
+                ) ?: throw IOException("该音质档位取链失败")
+                if (resolved.sourceInfo?.qualityId != switch.qualityId) {
+                    throw IOException("该音质档位当前不可用")
+                }
+                resolved
+            }
+            else -> throw IOException("当前播放源不可切换音质")
+        }
+    }
+
+    /** 选档强制解析（渠道歌）：只走获胜脚本/渠道的指定档。 */
+    private fun resolveChannelQualitySwitch(
+        context: Context,
+        song: ChannelSong,
+        switch: QualitySwitch,
+    ): Resolved {
+        if (switch.kind != SourceKind.Lx) throw IOException("当前播放源不可切换音质")
+        val scriptId = switch.scriptId ?: throw IOException("播放源信息已失效")
+        val source = switch.source ?: song.source
+        val store = LxScriptStore(context)
+        val info = store.list().firstOrNull { it.id == scriptId }
+            ?: throw IOException("脚本已不存在")
+        val scriptSource = store.source(scriptId) ?: throw IOException("脚本文件缺失")
+        val runtime = LxRuntime.session(scriptId, scriptSource, info.metadata, source)
+        val resolved = callMusicUrl(
+            scriptId, runtime, source, switch.qualityId,
+            switch.musicInfo ?: song.musicInfo, song.durationMs,
+            crossSource = switch.crossSource,
+        ) ?: throw IOException("该音质档位取链失败")
+        if (resolved.sourceInfo?.qualityId != switch.qualityId) {
+            throw IOException("该音质档位当前不可用")
+        }
+        return resolved
     }
 
     private fun resolveLocalFirst(
@@ -385,7 +582,11 @@ internal object OnlinePlaybackResolver {
             localMatchCache.remove(matchKey)
             return null
         }
-        return Resolved(match.uri, origin = localOriginLabel(match.format))
+        return Resolved(
+            match.uri,
+            origin = localOriginLabel(match.format),
+            sourceInfo = SourceInfo(SourceKind.Local, match.format),
+        )
     }
 
     private fun isReadable(context: Context, uri: String): Boolean {
@@ -442,19 +643,26 @@ internal object OnlinePlaybackResolver {
     ): Resolved {
         val settings = AudioSourceSettingsStore(context).current()
         val cacheKey =
-            "channel|${song.mediaId}|${settings.quality.level}|" +
+            "channel|${song.mediaId}|${settings.quality.level}|${settings.preferredLxQuality.orEmpty()}|" +
                 settings.enabledScriptIds.joinToString(",")
-        cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
-            channelOriginsState.update { origins -> origins + (song.mediaId to it.resolved.origin) }
-            return it.resolved
+        if (!pendingChannelSwitch.containsKey(song.mediaId)) {
+            cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
+                recordChannelResolved(song.mediaId, it.resolved)
+                return it.resolved
+            }
         }
         val lock = resolveLocks.computeIfAbsent(cacheKey) { Any() }
         return synchronized(lock) {
-            cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
-                channelOriginsState.update { origins ->
-                    origins + (song.mediaId to it.resolved.origin)
+            val switch = pendingChannelSwitch.remove(song.mediaId)
+            if (switch == null) {
+                cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
+                    recordChannelResolved(song.mediaId, it.resolved)
+                    return@synchronized it.resolved
                 }
-                return@synchronized it.resolved
+            } else {
+                val resolved = resolveChannelQualitySwitch(context, song, switch)
+                recordChannelResolved(song.mediaId, resolved)
+                return@synchronized remember(cacheKey, resolved, LxCacheTtlMs)
             }
             if (!forDownload &&
                 !PlaybackDownloadSettingsStore.mobileNetworkPlayback(context) &&
@@ -476,7 +684,7 @@ internal object OnlinePlaybackResolver {
                     val result = runCatching {
                         resolveChannelViaLx(
                             context, script.id, song,
-                            settings.autoFallback, settings.quality.lxQuality, deadlineMs,
+                            settings.autoFallback, (settings.preferredLxQuality ?: settings.quality.lxQuality), deadlineMs,
                         )
                     }.getOrNull()
                     result to lastLxError.get()
@@ -505,9 +713,7 @@ internal object OnlinePlaybackResolver {
                     val resolved = outcome.first
                     if (resolved != null) {
                         futures.forEach { it.cancel(true) }
-                        channelOriginsState.update {
-                            it + (song.mediaId to resolved.origin)
-                        }
+                        recordChannelResolved(song.mediaId, resolved)
                         return@synchronized remember(cacheKey, resolved, LxCacheTtlMs)
                     }
                     reasons += "LX「${script.displayName}」未返回可用地址" +
@@ -543,7 +749,7 @@ internal object OnlinePlaybackResolver {
         ) {
             attempts += {
                 callMusicUrl(
-                    baseRuntime, song.source, lxQuality, song.musicInfo, song.durationMs,
+                    scriptId, baseRuntime, song.source, lxQuality, song.musicInfo, song.durationMs,
                 )
             }
         }
@@ -560,7 +766,7 @@ internal object OnlinePlaybackResolver {
                     )
                     raceCandidates(candidates.take(MaxCrossAttempts), deadlineMs) { candidate ->
                         callMusicUrl(
-                            runtimeFor(candidate.source), candidate.source, lxQuality,
+                            scriptId, runtimeFor(candidate.source), candidate.source, lxQuality,
                             candidate.musicInfo, song.durationMs, crossSource = true,
                         )
                     }
@@ -656,7 +862,7 @@ internal object OnlinePlaybackResolver {
                 } else {
                     CrossPlatformSearch.baseMusicInfo("wy", songId.toString(), "", "", 0L)
                 }
-            attempts += { callMusicUrl(baseRuntime, "wy", lxQuality, musicInfo, durationMs) }
+            attempts += { callMusicUrl(scriptId, baseRuntime, "wy", lxQuality, musicInfo, durationMs) }
         }
         if (autoFallback && title.isNotBlank()) {
             val sources = listOf("kw", "kg", "tx", "mg").filter {
@@ -667,7 +873,7 @@ internal object OnlinePlaybackResolver {
                     val candidates = CrossPlatformSearch.searchAll(title, artist, durationMs, sources)
                     raceCandidates(candidates.take(MaxCrossAttempts), deadlineMs) { candidate ->
                         callMusicUrl(
-                            runtimeFor(candidate.source), candidate.source, lxQuality,
+                            scriptId, runtimeFor(candidate.source), candidate.source, lxQuality,
                             candidate.musicInfo, durationMs, crossSource = true,
                         )
                     }
@@ -735,6 +941,7 @@ internal object OnlinePlaybackResolver {
     private val lastLxError = ThreadLocal<String?>()
 
     private fun callMusicUrl(
+        scriptId: String,
         runtime: LxRuntime,
         source: String,
         requestedQuality: String,
@@ -777,6 +984,7 @@ internal object OnlinePlaybackResolver {
         }
         // 标签：平台 + 实际协商档位（quality 为与脚本声明协商后的结果，
         // 脚本声明更低实际档位时按更低显示），不读设置档位。
+        val declared = lxDeclaredQuality(result)
         return Resolved(
             url,
             headers,
@@ -784,9 +992,17 @@ internal object OnlinePlaybackResolver {
                 lxOriginLabel(
                     source = source,
                     negotiatedQuality = quality,
-                    declaredQuality = lxDeclaredQuality(result),
+                    declaredQuality = declared,
                     crossSource = crossSource,
                 ),
+            sourceInfo = SourceInfo(
+                kind = SourceKind.Lx,
+                qualityId = effectiveLxQuality(quality, declared) ?: quality,
+                scriptId = scriptId,
+                source = source,
+                musicInfo = musicInfo,
+                crossSource = crossSource,
+            ),
         )
     }
 

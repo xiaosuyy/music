@@ -23,8 +23,9 @@ internal object MetingResolver {
         if (uri.host.isNullOrBlank() || uri.userInfo != null) return null
         val br = when (quality) {
             NativeQuality.Standard -> "128"
+            NativeQuality.Higher -> "192"
             NativeQuality.Exhigh -> "320"
-            NativeQuality.Lossless -> "999"
+            else -> "999"
         }
         val params = linkedMapOf(
             "server" to "netease",

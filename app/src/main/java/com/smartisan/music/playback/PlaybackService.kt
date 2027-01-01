@@ -299,12 +299,11 @@ class PlaybackService : MediaLibraryService() {
                 return
             }
             consecutiveOnlineFailures += 1
-            val reason = songId?.let { OnlinePlaybackResolver.lastFailure(it) }
             if (!playbackPlayer.hasNextMediaItem() || consecutiveOnlineFailures > MaxConsecutiveSkips) {
                 mainHandler.post {
                     Toast.makeText(
                         this@PlaybackService,
-                        reason ?: "在线歌曲无法播放，已停止自动跳歌",
+                        "在线歌曲无法播放，已停止自动跳歌",
                         Toast.LENGTH_LONG,
                     ).show()
                 }
@@ -317,11 +316,6 @@ class PlaybackService : MediaLibraryService() {
                 p.seekToNextMediaItem()
                 p.prepare()
                 p.play()
-                Toast.makeText(
-                    this@PlaybackService,
-                    reason?.let { "已跳过：$it" } ?: "已跳过无法播放的在线歌曲",
-                    Toast.LENGTH_SHORT,
-                ).show()
             }
         }
     }

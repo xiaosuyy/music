@@ -69,11 +69,9 @@ import com.smartisan.music.R
 import com.smartisan.music.data.online.NeteaseRepository
 import com.smartisan.music.data.online.NeteaseSong
 import com.smartisan.music.data.online.SongDownloader
-import com.smartisan.music.data.settings.AudioSourceSettingsStore
 import com.smartisan.music.data.settings.LyricsFontSizeDefaultSp
 import com.smartisan.music.data.settings.LyricsFontSizeMaxSp
 import com.smartisan.music.data.settings.LyricsFontSizeMinSp
-import com.smartisan.music.data.settings.NativeQuality
 import com.smartisan.music.data.settings.PlaybackSettings
 import com.smartisan.music.data.settings.PlaybackSettingsStore
 import com.smartisan.music.ui.components.SmartisanModal
@@ -146,6 +144,8 @@ internal data class PlaybackMoreSheetCallbacks(
     val onOpenPlaylist: (Long, String) -> Unit = { _, _ -> },
     /** 查看歌曲百科：百科页由播放页层渲染，盖在更多面板之上。 */
     val onOpenWiki: () -> Unit = {},
+    /** 音质行：打开播放源档位窗口（播放页层渲染）。 */
+    val onQualityClick: () -> Unit = {},
 )
 
 /**
@@ -197,7 +197,6 @@ internal fun PlaybackMoreSheet(
     }
     var similarVisible by remember { mutableStateOf(false) }
     var pickerVisible by remember { mutableStateOf(false) }
-    var qualityVisible by remember { mutableStateOf(false) }
     var speedVisible by remember { mutableStateOf(false) }
     var lyricsSizeVisible by remember { mutableStateOf(false) }
     val playbackSettingsStore =
@@ -455,7 +454,10 @@ internal fun PlaybackMoreSheet(
                 callbacks = callbacks,
                 onCollect = ::collect,
                 onInfoClick = callbacks.onOpenWiki,
-                onQualityClick = { qualityVisible = true },
+                onQualityClick = {
+                    callbacks.onDismissRequest()
+                    callbacks.onQualityClick()
+                },
                 onSpeedClick = { speedVisible = true },
                 lyricsFontSizeSp = playbackSettings.lyricsFontSizeSp,
                 onLyricsSizeClick = { lyricsSizeVisible = true },
@@ -523,12 +525,6 @@ internal fun PlaybackMoreSheet(
                 onToast = ::toast,
             )
         }
-    }
-    if (qualityVisible) {
-        MoreQualityDialog(
-            onDismiss = { qualityVisible = false },
-            onToast = ::toast,
-        )
     }
     if (speedVisible) {
         MoreSpeedDialog(
@@ -1056,89 +1052,6 @@ private fun MoreLyricsSizeDialog(
                         ),
                     maxLines = 1,
                 )
-            }
-        }
-    }
-}
-
-/** 音质选择：真实切换 AudioSourceSettingsStore 的原生音质设置，下一首解析生效。 */
-@Composable
-private fun MoreQualityDialog(
-    onDismiss: () -> Unit,
-    onToast: (String) -> Unit,
-) {
-    val context = LocalContext.current
-    val store = remember(context) { AudioSourceSettingsStore(context.applicationContext) }
-    var selected by remember { mutableStateOf(store.current().quality) }
-    SmartisanModal(onDismiss = onDismiss, modifier = Modifier.fillMaxWidth(), bottom = true) {
-        Column(
-            Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
-                .background(LocalMusicColors.current.surfaceCard)
-                .navigationBarsPadding()
-                .padding(bottom = 12.dp),
-        ) {
-            MoreSubSheetTitle("音质选择")
-            NativeQuality.entries.forEach { quality ->
-                Row(
-                    Modifier.fillMaxWidth()
-                        .heightIn(min = 54.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.Button,
-                            onClick =
-                                smartisanClick {
-                                    store.setQuality(quality)
-                                    selected = quality
-                                    onToast("音质已切换为" + quality.label + "，下一首生效")
-                                    onDismiss()
-                                },
-                        )
-                        .padding(horizontal = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        BasicText(
-                            quality.label,
-                            style =
-                                moreRowTextStyle(
-                                    if (selected == quality) {
-                                        LocalMusicColors.current.playingRed
-                                    } else {
-                                        LocalMusicColors.current.textPrimary
-                                    },
-                                ),
-                            maxLines = 1,
-                        )
-                        BasicText(
-                            when (quality) {
-                                NativeQuality.Standard -> "standard · 128k"
-                                NativeQuality.Exhigh -> "exhigh · 320k"
-                                NativeQuality.Lossless -> "lossless · FLAC（需会员权限）"
-                            },
-                            style =
-                                TextStyle(
-                                    fontSize = 12.sp,
-                                    color = LocalMusicColors.current.textTertiary,
-                                    platformStyle =
-                                        PlatformTextStyle(includeFontPadding = true),
-                                ),
-                            maxLines = 1,
-                        )
-                    }
-                    if (selected == quality) {
-                        Canvas(Modifier.size(20.dp)) {
-                            val grid = iconGrid()
-                            gridPolyline(
-                                grid,
-                                listOf(4.5f to 12.5f, 9.5f to 17.5f, 19.5f to 6.5f),
-                                Color(0xFFE64040),
-                                widthUnits = 1.65f,
-                            )
-                        }
-                    }
-                }
             }
         }
     }

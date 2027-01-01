@@ -119,6 +119,10 @@ internal class LxRuntime private constructor() : Closeable {
     fun qualityFor(source: String, requested: String): String =
         negotiateLxQuality(qualitiesSnapshot[source].orEmpty(), requested)
 
+    /** 脚本 inited 为该渠道实际声明的音质档位（未声明为空，不猜）。 */
+    fun declaredQualities(source: String): List<String> =
+        qualitiesSnapshot[source].orEmpty()
+
     /**
      * 调用脚本动作。musicUrl 返回 String 或 {url, headers} 的 Map；
      * lyric 返回 Map（lyric/tlyric 等）或 String；pic 返回 String。

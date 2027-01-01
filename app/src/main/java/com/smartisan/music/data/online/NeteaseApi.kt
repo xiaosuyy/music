@@ -170,6 +170,8 @@ internal object NeteaseApi {
             .put("ids", "[$songId]")
             .put("level", level)
             .put("encodeType", "flac")
+        // 沉浸环绕声需带 immerseType 才回 5.1 声道流（开源实现口径）。
+        if (level == "sky") payload.put("immerseType", "c51")
         val json = NeteaseHttp.postEapi(InterfaceHost, "/song/enhance/player/url/v1", payload)
         return parseSongUrlV1(json)
     }
@@ -1308,7 +1310,11 @@ internal object NeteaseApi {
                 privilege.optString("playMaxBrLevel")
             }.lowercase()
         return when (level) {
+            "sky" -> "沉浸环绕声"
             "jymaster" -> "超清母带"
+            "vivid" -> "臻音全景声"
+            "dolby" -> "杜比全景声"
+            "jyeffect" -> "高清臻音"
             "hires" -> "Hi-Res"
             "lossless" -> "无损"
             else -> null

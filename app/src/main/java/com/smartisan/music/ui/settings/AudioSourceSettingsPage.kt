@@ -178,12 +178,8 @@ internal fun AudioSourceSettingsPage(
                 NativeQuality.entries.forEachIndexed { index, quality ->
                     ChoiceRow(
                         title = quality.label,
-                        subtitle =
-                            when (quality) {
-                                NativeQuality.Standard -> "standard · 128k"
-                                NativeQuality.Exhigh -> "exhigh · 320k"
-                                NativeQuality.Lossless -> "lossless · FLAC（需会员权限）"
-                            },
+                        subtitle = quality.level + " · " + quality.subtitle +
+                            (quality.badge?.let { "（需 $it 权限）" } ?: ""),
                         selected = settings.quality == quality,
                         showDivider = index < NativeQuality.entries.lastIndex,
                     ) {

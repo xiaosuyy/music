@@ -87,7 +87,9 @@ import com.smartisan.music.ui.components.peekArtworkThumbnail
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -163,6 +165,8 @@ fun PlaybackScreen(
             mutableLongStateOf(state.currentPositionMs)
         }
     var showMorePanel by rememberSaveable { mutableStateOf(false) }
+    var showQualitySheet by rememberSaveable { mutableStateOf(false) }
+    var qualityRestorePositionMs by remember { mutableLongStateOf(0L) }
     var showSongWiki by rememberSaveable { mutableStateOf(false) }
     var showSleepTimerDialog by rememberSaveable { mutableStateOf(false) }
     var currentVisualPage by rememberSaveable { mutableStateOf(PlaybackVisualPage.Cover) }
@@ -232,7 +236,9 @@ fun PlaybackScreen(
     }
 
     BackHandler {
-        if (showSongWiki) {
+        if (showQualitySheet) {
+            showQualitySheet = false
+        } else if (showSongWiki) {
             // 百科盖在更多之上：返回只关百科，更多面板保留。
             showSongWiki = false
         } else if (showSleepTimerDialog) {
@@ -751,12 +757,21 @@ fun PlaybackScreen(
     }
     val coverPreviewPositionMs = coverPageState.previewPositionMs
     val boundedLivePositionMs = livePositionMs.coerceIn(0L, durationMs.coerceAtLeast(0L))
-    val displayPositionMs =
+    val rawDisplayPositionMs =
         if (currentVisualPage == PlaybackVisualPage.Cover) {
             coverPreviewPositionMs?.coerceIn(0L, durationMs.coerceAtLeast(0L))
                 ?: boundedLivePositionMs
         } else {
             boundedLivePositionMs
+        }
+    // 切档缓冲期播放器进度可能短暂归零，显示保持切档前进度直到追上。
+    val displayPositionMs =
+        if (qualityRestorePositionMs > 0L &&
+            boundedLivePositionMs < qualityRestorePositionMs - 2_000L
+        ) {
+            qualityRestorePositionMs.coerceIn(0L, durationMs.coerceAtLeast(0L))
+        } else {
+            rawDisplayPositionMs
         }
     val noLyricsLine = stringResource(R.string.playback_more_primary_line)
     val fallbackLyricsLines =
@@ -800,6 +815,233 @@ fun PlaybackScreen(
     val displayOriginLabel =
         actualQualityLabel
             ?: if (currentOnlineSongId == null && !currentIsChannel) originLabel else ""
+
+    // ---- 当前歌曲音质窗口：只列当前播放源实际提供的档位 ----
+    val sourceInfos by com.smartisan.music.playback.OnlinePlaybackResolver
+        .sourceInfos.collectAsState()
+    val channelSourceInfos by com.smartisan.music.playback.OnlinePlaybackResolver
+        .channelSourceInfos.collectAsState()
+    val currentSourceInfo = when {
+        currentOnlineSongId != null -> sourceInfos[currentOnlineSongId]
+        currentIsChannel -> channelSourceInfos[currentMediaId]
+        else -> null
+    }
+    var qualityOptions by remember(currentMediaId) {
+        mutableStateOf<List<QualityOption>>(emptyList())
+    }
+    var qualityLoading by remember(currentMediaId) { mutableStateOf(false) }
+    var qualitySwitchingId by remember(currentMediaId) { mutableStateOf<String?>(null) }
+    var qualityEmptyText by remember(currentMediaId) {
+        mutableStateOf("当前播放源未提供可切换音质")
+    }
+    val qualitySourceLabel = when {
+        currentIsChannel -> currentMediaItem?.let {
+            com.smartisan.music.data.lx.channelSongFromItem(it)?.source
+        }?.uppercase() ?: "渠道"
+        currentOnlineSongId != null -> when (currentSourceInfo?.kind) {
+            com.smartisan.music.playback.OnlinePlaybackResolver.SourceKind.Lx ->
+                currentSourceInfo.source?.uppercase() ?: "脚本"
+            com.smartisan.music.playback.OnlinePlaybackResolver.SourceKind.Meting -> "Meting"
+            com.smartisan.music.playback.OnlinePlaybackResolver.SourceKind.Local -> "本地"
+            else -> "默认"
+        }
+        else -> "本地"
+    }
+    LaunchedEffect(showQualitySheet, currentMediaId, currentSourceInfo) {
+        if (!showQualitySheet) return@LaunchedEffect
+        qualityLoading = true
+        val info = currentSourceInfo
+        val songId = currentOnlineSongId
+        val options = withContext(Dispatchers.IO) {
+            runCatching {
+                when {
+                    currentIsChannel -> {
+                        if (info?.kind ==
+                            com.smartisan.music.playback.OnlinePlaybackResolver.SourceKind.Lx &&
+                            info.scriptId != null && info.source != null
+                        ) {
+                            val declared = com.smartisan.music.playback
+                                .OnlinePlaybackResolver.declaredLxQualities(
+                                    context, info.scriptId, info.source,
+                                )
+                            LxQualityDisplayOrder.filter { it in declared }
+                                .map(::lxQualityOption)
+                        } else {
+                            emptyList()
+                        }
+                    }
+                    songId != null -> when (info?.kind) {
+                        com.smartisan.music.playback.OnlinePlaybackResolver.SourceKind.Lx -> {
+                            if (info.scriptId != null && info.source != null) {
+                                val declared = com.smartisan.music.playback
+                                    .OnlinePlaybackResolver.declaredLxQualities(
+                                        context, info.scriptId, info.source,
+                                    )
+                                LxQualityDisplayOrder.filter { it in declared }
+                                    .map(::lxQualityOption)
+                            } else {
+                                emptyList()
+                            }
+                        }
+                        com.smartisan.music.playback.OnlinePlaybackResolver.SourceKind.Local,
+                        com.smartisan.music.playback.OnlinePlaybackResolver.SourceKind.Meting,
+                        -> listOf(
+                            QualityOption(
+                                id = info.qualityId ?: "current",
+                                name = displayOriginLabel.ifBlank { "当前音质" },
+                                english = "",
+                                subtitle = "当前播放源不可切换音质",
+                                enabled = false,
+                            ),
+                        )
+                        else -> {
+                            // 原生源（或尚未解析出源）：逐档真实探测，
+                            // 只显示请求得到完整地址的档。
+                            val probed = com.smartisan.music.playback
+                                .OnlinePlaybackResolver.probeNativeQualities(songId)
+                            val current = info?.qualityId?.let {
+                                com.smartisan.music.data.settings.NativeQuality.fromLevel(it)
+                            }
+                            val all = (probed + listOfNotNull(current)).distinct()
+                            NativeQualityDisplayOrder.filter { it in all }
+                                .map(::nativeQualityOption)
+                        }
+                    }
+                    else -> listOf(
+                        QualityOption(
+                            id = "local",
+                            name = displayOriginLabel.ifBlank { "本地" },
+                            english = "",
+                            subtitle = "本地文件不可切换音质",
+                            enabled = false,
+                        ),
+                    )
+                }
+            }.getOrDefault(emptyList())
+        }
+        qualityOptions = options
+        qualityEmptyText = when {
+            currentIsChannel && info == null -> "歌曲解析完成后可查看可用音质"
+            else -> "当前播放源未提供可切换音质"
+        }
+        qualityLoading = false
+    }
+    fun selectQuality(option: QualityOption) {
+        val info = currentSourceInfo
+        if (!option.enabled || option.id == info?.qualityId ||
+            qualitySwitchingId != null
+        ) {
+            return
+        }
+        val playbackController = controller ?: return
+        val item = state.mediaItem ?: return
+        // 记录点选时进度；预解析期间歌曲继续播，重载时取两者较大值。
+        val clickPositionMs = playbackController.currentPosition
+        qualitySwitchingId = option.id
+        scope.launch {
+            val store = com.smartisan.music.data.settings.AudioSourceSettingsStore(context)
+            val previous = store.current()
+            val isNative = !currentIsChannel && currentOnlineSongId != null &&
+                info?.kind != com.smartisan.music.playback.OnlinePlaybackResolver.SourceKind.Lx
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (isNative) {
+                        val quality = com.smartisan.music.data.settings.NativeQuality
+                            .fromLevel(option.id)
+                            ?: throw IllegalStateException("未知音质档位")
+                        store.setQuality(quality)
+                        com.smartisan.music.playback.OnlinePlaybackResolver
+                            .requestOnlineQualitySwitch(
+                                currentOnlineSongId!!,
+                                com.smartisan.music.playback.OnlinePlaybackResolver
+                                    .QualitySwitch(
+                                        kind = com.smartisan.music.playback
+                                            .OnlinePlaybackResolver.SourceKind.Native,
+                                        qualityId = option.id,
+                                    ),
+                            )
+                        com.smartisan.music.playback.OnlinePlaybackResolver.resolve(
+                            context, currentOnlineSongId, item, prewarm = true,
+                        )
+                    } else {
+                        // LX 档：记住 LX 偏好，原生档同步到最接近的一档。
+                        store.setPreferredLxQuality(option.id)
+                        val closest = com.smartisan.music.data.settings.NativeQuality.entries
+                            .firstOrNull { it.lxQuality == option.id }
+                        if (closest != null) {
+                            store.setQuality(closest, clearLxQuality = false)
+                        }
+                        val switch = com.smartisan.music.playback.OnlinePlaybackResolver
+                            .QualitySwitch(
+                                kind = com.smartisan.music.playback.OnlinePlaybackResolver
+                                    .SourceKind.Lx,
+                                qualityId = option.id,
+                                scriptId = info?.scriptId,
+                                source = info?.source,
+                                musicInfo = info?.musicInfo,
+                                crossSource = info?.crossSource == true,
+                            )
+                        if (currentIsChannel) {
+                            val song = com.smartisan.music.data.lx.channelSongFromItem(item)
+                                ?: currentMediaId?.let {
+                                    com.smartisan.music.data.lx.ChannelSongStore.find(context, it)
+                                }
+                                ?: throw IllegalStateException("渠道歌曲信息已失效")
+                            com.smartisan.music.playback.OnlinePlaybackResolver
+                                .requestChannelQualitySwitch(song.mediaId, switch)
+                            com.smartisan.music.playback.OnlinePlaybackResolver
+                                .resolveChannel(context, song)
+                        } else {
+                            com.smartisan.music.playback.OnlinePlaybackResolver
+                                .requestOnlineQualitySwitch(currentOnlineSongId!!, switch)
+                            com.smartisan.music.playback.OnlinePlaybackResolver.resolve(
+                                context, currentOnlineSongId, item, prewarm = true,
+                            )
+                        }
+                    }
+                }
+            }
+            qualitySwitchingId = null
+            result.onSuccess {
+                // 预解析成功才重载当前曲，进度与播放状态保持。
+                val position = maxOf(clickPositionMs, playbackController.currentPosition)
+                qualityRestorePositionMs = position
+                val wasPlaying = playbackController.playWhenReady
+                val index = playbackController.currentMediaItemIndex
+                // 同条目 replace 会被播放器当作未变化不重新取流（音质切了流没切）；
+                // 换唯一 customCacheKey 并整队重设，强制按新档重新解析取流，
+                // 位置直接落在原进度，缓冲不回开头。
+                val reloadedItem = item.buildUpon()
+                    .setCustomCacheKey(
+                        item.mediaId + "|q|" + option.id + "|" +
+                            System.currentTimeMillis(),
+                    )
+                    .build()
+                val queue = (0 until playbackController.mediaItemCount).map { i ->
+                    if (i == index) reloadedItem
+                    else playbackController.getMediaItemAt(i)
+                }
+                playbackController.setMediaItems(queue, index, position)
+                playbackController.prepare()
+                if (wasPlaying) playbackController.play()
+                showQualitySheet = false
+                android.widget.Toast.makeText(
+                    context,
+                    "音质已切换为" + option.name,
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }.onFailure {
+                // 切失败回退原偏好，当前播放不动。
+                store.setQuality(previous.quality, clearLxQuality = false)
+                store.setPreferredLxQuality(previous.preferredLxQuality)
+                android.widget.Toast.makeText(
+                    context,
+                    "切换失败，已保持原音质",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
     val trackLyrics =
         remember(state.mediaItem?.mediaId, controllerTracks) {
             val item = state.mediaItem
@@ -1257,8 +1499,9 @@ fun PlaybackScreen(
             PlaybackFigureProgress(
                 durationMs = durationMs,
                 positionMs = displayPositionMs,
-                centerLabel = displayOriginLabel,
+                centerLabel = displayOriginLabel.ifBlank { "音质" },
                 onSeek = { positionMs -> controller?.seekTo(positionMs) },
+                onCenterLabelClick = { showQualitySheet = true },
             )
             // 控制行居于进度条与底排正中间：上下弹性间距均分。
             Spacer(Modifier.weight(0.4f))
@@ -1420,7 +1663,7 @@ fun PlaybackScreen(
                     albumName = moreAlbumName,
                     artists = moreArtists,
                     qualityValue = moreQualityValue,
-                    qualitySelectable = currentOnlineSongId != null,
+                    qualitySelectable = true,
                     infoRows = moreInfoRows,
                     sleepTimerActive = sleepTimerState.isActive,
                     sleepTimerRemainingMs = sleepTimerState.remainingMs,
@@ -1539,6 +1782,7 @@ fun PlaybackScreen(
                     onOpenComments = onCommentsRequested,
                     onOpenPlaylist = onOpenOnlinePlaylist,
                     onOpenWiki = { showSongWiki = true },
+                    onQualityClick = { showQualitySheet = true },
                     onPlaybackSpeedSelect = { speed ->
                         // 先乐观刷新显示，再落到播放器；监听器回调会再同步一次真实值。
                         playbackSpeed = speed
@@ -1570,6 +1814,20 @@ fun PlaybackScreen(
                 }
             },
         )
+
+    if (showQualitySheet) {
+        PlaybackQualitySheet(
+            sourceLabel = qualitySourceLabel,
+            options = qualityOptions,
+            selectedId = currentSourceInfo?.qualityId
+                ?: if (currentOnlineSongId == null && !currentIsChannel) "local" else null,
+            loading = qualityLoading,
+            switchingId = qualitySwitchingId,
+            emptyText = qualityEmptyText,
+            onSelect = ::selectQuality,
+            onDismiss = { showQualitySheet = false },
+        )
+    }
     artistPicker?.let { choices ->
         ArtistPickerSheet(
             artistNames = choices.map { it.second },

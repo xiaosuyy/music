@@ -26,7 +26,11 @@ internal fun nativeOriginLabel(
             "exhigh" -> 3
             "lossless" -> 4
             "hires" -> 5
+            "jyeffect" -> 7
+            "vivid" -> 8
+            "dolby" -> 9
             "jymaster" -> 6
+            "sky" -> 10
             else -> null
         }
     // br 封顶：128k 档最高标准、192k 档最高较高、320k 档最高极高。
@@ -36,7 +40,7 @@ internal fun nativeOriginLabel(
             bitrate <= 160_000L -> 1
             bitrate <= 256_000L -> 2
             bitrate <= 400_000L -> 3
-            else -> 6
+            else -> 10
         }
     val isFlac = type.lowercase(Locale.ROOT).contains("flac")
     val rank =
@@ -45,7 +49,7 @@ internal fun nativeOriginLabel(
             isFlac && bitrate > 400_000L && (levelRank == null || levelRank < 4) -> 4
             levelRank != null && bitrateCap != null -> minOf(levelRank, bitrateCap)
             levelRank != null -> levelRank
-            bitrateCap != null && bitrateCap < 6 -> bitrateCap
+            bitrateCap != null && bitrateCap < 10 -> bitrateCap
             else -> null
         }
     val label =
@@ -56,6 +60,10 @@ internal fun nativeOriginLabel(
             4 -> "无损"
             5 -> "Hi-Res"
             6 -> "超清母带"
+            7 -> "高清臻音"
+            8 -> "臻音全景声"
+            9 -> "杜比全景声"
+            10 -> "沉浸环绕声"
             else -> null
         }
     return if (label == null) "原生" else "原生$label"
@@ -75,15 +83,7 @@ internal fun lxOriginLabel(
     declaredQuality: String? = null,
     crossSource: Boolean = false,
 ): String {
-    val negotiated = normalizeLxQuality(negotiatedQuality)
-    val declared = normalizeLxQuality(declaredQuality)
-    val quality =
-        when {
-            negotiated != null && declared != null ->
-                if (lxQualityRank(declared) <= lxQualityRank(negotiated)) declared
-                else negotiated
-            else -> declared ?: negotiated
-        }
+    val quality = effectiveLxQuality(negotiatedQuality, declaredQuality)
     return when (quality) {
         null -> ""
         "flac" -> "无损"
@@ -97,6 +97,18 @@ internal fun lxOriginLabel(
                 else -> "极高"
             }
         }
+    }
+}
+
+/** LX 实际档位：协商档与脚本声明实际档取更低者，不报没拿到的。 */
+internal fun effectiveLxQuality(negotiatedQuality: String?, declaredQuality: String?): String? {
+    val negotiated = normalizeLxQuality(negotiatedQuality)
+    val declared = normalizeLxQuality(declaredQuality)
+    return when {
+        negotiated != null && declared != null ->
+            if (lxQualityRank(declared) <= lxQualityRank(negotiated)) declared
+            else negotiated
+        else -> declared ?: negotiated
     }
 }
 
