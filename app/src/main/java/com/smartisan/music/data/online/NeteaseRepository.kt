@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import com.smartisan.music.data.search.isSearchableSongDuration
 import kotlinx.coroutines.withContext
 
 /**
@@ -119,13 +120,40 @@ object NeteaseRepository {
     suspend fun topArtists(limit: Int = 30): Result<List<NeteaseArtist>> =
         runCatchingIo { NeteaseApi.topArtists(limit) }
 
+    /**
+     * [filterShortSongs] 仅搜索页传 true：明确 <1 分钟的单曲过滤不显示
+     * （时长未知 0 保留）；整页全被过滤且还有下一页时自动续拉（上限
+     * 20 页），避免空白结果。内部匹配类调用保持默认 false 不受影响。
+     */
     suspend fun search(
         keyword: String,
         type: NeteaseSearchType,
         limit: Int = 30,
         offset: Int = 0,
+        filterShortSongs: Boolean = false,
     ): Result<NeteaseSearchResult> = runCatchingIo {
-        NeteaseApi.search(keyword, type, limit, offset)
+        if (!filterShortSongs) {
+            NeteaseApi.search(keyword, type, limit, offset)
+        } else {
+            var currentOffset = offset
+            var attempts = 0
+            var page: NeteaseSearchResult
+            do {
+                attempts += 1
+                page = NeteaseApi.search(keyword, type, limit, currentOffset)
+                val kept = page.songs.filter {
+                    isSearchableSongDuration(it.durationMs)
+                }
+                if (kept.isNotEmpty() || page.songs.isEmpty() ||
+                    !page.hasMore || attempts >= 20
+                ) {
+                    page = page.copy(songs = kept)
+                    break
+                }
+                currentOffset += page.songs.size
+            } while (true)
+            page
+        }
     }
 
     suspend fun songDetail(ids: List<Long>): Result<List<NeteaseSong>> =
@@ -370,7 +398,14 @@ object NeteaseRepository {
         runCatchingIo { NeteaseApi.hotSearchWords() }
 
     suspend fun searchSuggest(keyword: String): Result<NeteaseSearchResult> =
-        runCatchingIo { NeteaseApi.searchSuggest(keyword) }
+        runCatchingIo {
+            val result = NeteaseApi.searchSuggest(keyword)
+            result.copy(
+                songs = result.songs.filter {
+                    isSearchableSongDuration(it.durationMs)
+                },
+            )
+        }
 
     suspend fun dailySignin(): Result<NeteaseDailySigninResult> =
         runCatchingIo { NeteaseApi.dailySignin() }

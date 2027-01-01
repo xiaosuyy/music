@@ -364,9 +364,12 @@ private fun loadSidecarLyrics(context: Context, uri: android.net.Uri): EmbeddedL
         context.contentResolver.query(
             android.provider.MediaStore.Files.getContentUri("external"),
             arrayOf(android.provider.MediaStore.MediaColumns._ID),
-            android.provider.MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " +
-                android.provider.MediaStore.MediaColumns.RELATIVE_PATH + "=?",
-            arrayOf(lrcName, relativePath),
+            "(" + android.provider.MediaStore.MediaColumns.DISPLAY_NAME +
+                "=? OR " + android.provider.MediaStore.MediaColumns.DISPLAY_NAME +
+                "=?) AND (" + android.provider.MediaStore.MediaColumns.RELATIVE_PATH +
+                "=? OR " + android.provider.MediaStore.MediaColumns.RELATIVE_PATH +
+                "=?)",
+            arrayOf(lrcName, "$lrcName.txt", relativePath, "Download/SmartisanMusic/"),
             null,
         )?.use { cursor ->
             if (cursor.moveToFirst()) {

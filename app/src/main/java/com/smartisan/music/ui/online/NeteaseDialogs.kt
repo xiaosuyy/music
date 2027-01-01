@@ -298,6 +298,113 @@ internal fun NeteaseSongActionSheet(
     }
 }
 
+/**
+ * 渠道搜索歌曲更多弹层：只能听和下载——只有下一首播放/下载到本地库，
+ * 无喜欢、无收藏到歌单、无评论/分享链接等网易入口。
+ */
+@Composable
+internal fun ChannelSongActionSheet(
+    song: com.smartisan.music.data.lx.ChannelSong,
+    onDismiss: () -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val browser = com.smartisan.music.playback.LocalPlaybackBrowser.current
+    SmartisanModal(onDismiss = onDismiss, modifier = Modifier.fillMaxWidth(), bottom = true) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(
+                    androidx.compose.foundation.shape.RoundedCornerShape(
+                        topStart = 16.dp,
+                        topEnd = 16.dp,
+                    ),
+                )
+                .background(LocalMusicColors.current.surfaceCard)
+                .navigationBarsPadding()
+                .padding(bottom = 8.dp),
+        ) {
+            Box(
+                Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 0.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .size(width = 32.dp, height = 3.dp)
+                        .clip(androidx.compose.foundation.shape.RoundedCornerShape(2.dp))
+                        .background(LocalMusicColors.current.dividerSoft),
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                NeteaseCover(
+                    url = song.coverUrl,
+                    modifier = Modifier.size(40.dp),
+                    cornerRadius = 4.dp,
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    OnlineText(
+                        text = "歌曲：" + song.name,
+                        size = 14,
+                        lineHeight = 18,
+                        weight = androidx.compose.ui.text.font.FontWeight.Medium,
+                        color = LocalMusicColors.current.textEmphasis,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    OnlineText(
+                        text = song.singer.ifBlank { "未知歌手" },
+                        size = 11,
+                        color = LocalMusicColors.current.textTertiary,
+                    )
+                }
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(LocalMusicColors.current.dividerSoft.copy(alpha = 0.5f)),
+            )
+            SongSheetAction(SongSheetGlyph.Next, "下一首播放") {
+                val playbackBrowser = browser
+                if (playbackBrowser == null) {
+                    onToast("播放器未就绪")
+                } else {
+                    com.smartisan.music.data.lx.ChannelSongStore
+                        .remember(context, listOf(song))
+                    val item = song.toMediaItem()
+                    if (playbackBrowser.mediaItemCount == 0) {
+                        playbackBrowser.setMediaItem(item)
+                        playbackBrowser.prepare()
+                        playbackBrowser.play()
+                    } else {
+                        playbackBrowser.addMediaItem(
+                            playbackBrowser.currentMediaItemIndex + 1,
+                            item,
+                        )
+                    }
+                    onToast("已加入下一首播放")
+                }
+                onDismiss()
+            }
+            SongSheetAction(SongSheetGlyph.Download, "下载到本地库") {
+                val added = com.smartisan.music.data.online.DownloadManager
+                    .enqueueChannel(context, listOf(song))
+                onToast(
+                    if (added > 0) {
+                        "已加入下载队列，可在「我的-下载」查看进度"
+                    } else {
+                        "这首歌已下载或已在下载队列中，未重复下载"
+                    },
+                )
+                onDismiss()
+            }
+        }
+    }
+}
+
 private enum class SongSheetGlyph {
     Download,
     Similar,

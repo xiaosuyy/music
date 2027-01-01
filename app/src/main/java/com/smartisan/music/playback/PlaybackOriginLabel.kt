@@ -212,3 +212,42 @@ internal fun localOriginLabel(format: String?): String {
     val normalized = format?.trim()?.takeIf { it.isNotEmpty() } ?: return "本地"
     return "本地 ${normalized.uppercase(Locale.ROOT)}"
 }
+
+/**
+ * 实际播放流标签：只认播放器 format 的真实 mime/codecs 与码率，
+ * 如 FLAC · 900kbps / MP3 · 320kbps / 128kbps。码率拿不到只写格式，
+ * 格式也拿不到返回 null（调用方不显示，不拿请求档位冒充）。
+ */
+internal fun actualStreamLabel(
+    sampleMimeType: String?,
+    codecs: String?,
+    bitrate: Int,
+    averageBitrate: Int,
+): String? {
+    val mime = sampleMimeType?.lowercase(Locale.ROOT).orEmpty()
+    val codec = codecs?.lowercase(Locale.ROOT).orEmpty()
+    val format =
+        when {
+            mime.contains("flac") || codec.contains("flac") -> "FLAC"
+            mime.contains("mpeg") || codec.contains("mp3") -> "MP3"
+            mime.contains("mp4a") || codec.contains("mp4a") || mime.contains("aac") -> "AAC"
+            mime.contains("opus") || codec.contains("opus") -> "OPUS"
+            mime.contains("vorbis") || codec.contains("vorbis") -> "OGG"
+            mime.contains("alac") || codec.contains("alac") -> "ALAC"
+            mime.contains("wav") || mime.contains("wave") -> "WAV"
+            mime.contains("ape") -> "APE"
+            else -> null
+        }
+    val bps = when {
+        bitrate > 0 -> bitrate
+        averageBitrate > 0 -> averageBitrate
+        else -> 0
+    }
+    val kbps = if (bps > 0) "${(bps + 500) / 1000}kbps" else null
+    return when {
+        format != null && kbps != null -> "$format · $kbps"
+        format != null -> format
+        kbps != null -> kbps
+        else -> null
+    }
+}

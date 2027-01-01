@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.smartisan.music.data.lx.ChannelSong
 import com.smartisan.music.data.settings.PlaybackDownloadSettingsStore
 import com.smartisan.music.playback.OnlinePlaybackResolver
 import java.io.File
@@ -36,19 +37,82 @@ internal object SongDownloader {
         song: NeteaseSong,
         onProgress: (Int) -> Unit,
         onResolvedQuality: (String) -> Unit = {},
+    ): Outcome = downloadCore(
+        context = context,
+        title = song.name,
+        artist = song.artistText,
+        album = song.albumName,
+        durationMs = song.durationMs,
+        coverUrl = song.coverUrl,
+        resolve = {
+            // 下载音质与播放一致：同一解析链、同一音质设置，不单独设下载音质。
+            OnlinePlaybackResolver.resolve(
+                context, song.id, song.toOnlineMediaItem(), forDownload = true,
+            )
+        },
+        fetchLyrics = { fetchLyrics(context, song) },
+        recordDownload = { savedName ->
+            // 持久化下载记录（在线 id + 落盘文件名/目录），获取封面歌词
+            // 时按 id 直达原曲，不再靠搜索匹配。
+            runCatching {
+                DownloadRecordStore.record(
+                    context, song, savedName, downloadRelativePath(context),
+                )
+            }
+        },
+        onProgress = onProgress,
+        onResolvedQuality = onResolvedQuality,
+    )
+
+    /**
+     * 渠道歌曲下载：取链走多脚本竞速（与播放一致），封面/歌词/标签/落盘
+     * 与在线下载同一管线；歌词走 ChannelLyrics（脚本 lyric 优先，
+     * 无声明默认渠道同曲匹配兜底），拿不到不编造。
+     */
+    fun downloadChannel(
+        context: Context,
+        song: ChannelSong,
+        onProgress: (Int) -> Unit,
+        onResolvedQuality: (String) -> Unit = {},
+    ): Outcome = downloadCore(
+        context = context,
+        title = song.name,
+        artist = song.singer,
+        album = song.albumName,
+        durationMs = song.durationMs,
+        coverUrl = song.coverUrl,
+        resolve = {
+            OnlinePlaybackResolver.resolveChannel(context, song, forDownload = true)
+        },
+        fetchLyrics = {
+            runCatching {
+                ChannelLyrics.fetch(context, song)?.first.orEmpty()
+            }.getOrDefault("")
+        },
+        recordDownload = {},
+        onProgress = onProgress,
+        onResolvedQuality = onResolvedQuality,
+    )
+
+    private fun downloadCore(
+        context: Context,
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Long,
+        coverUrl: String?,
+        resolve: () -> OnlinePlaybackResolver.Resolved,
+        fetchLyrics: () -> String,
+        recordDownload: (String) -> Unit,
+        onProgress: (Int) -> Unit,
+        onResolvedQuality: (String) -> Unit,
     ): Outcome {
         if (!PlaybackDownloadSettingsStore.mobileNetworkDownload(context) &&
             PlaybackDownloadSettingsStore.isOnCellular(context)
         ) {
             throw IllegalStateException("已关闭使用移动网络下载")
         }
-        // 下载音质与播放一致：同一解析链、同一音质设置，不单独设下载音质。
-        val resolved = OnlinePlaybackResolver.resolve(
-            context,
-            song.id,
-            song.toOnlineMediaItem(),
-            forDownload = true,
-        )
+        val resolved = resolve()
         onResolvedQuality(resolved.origin)
         if (!resolved.url.startsWith("http://") && !resolved.url.startsWith("https://")) {
             // 本地优先命中：本地库已有同一首歌，不重复下载。
@@ -56,7 +120,7 @@ internal object SongDownloader {
         }
         val urlExtension = extensionOf(resolved.url)
         val baseName = sanitizeFileName(
-            song.artistText.ifBlank { "未知歌手" } + " - " + song.name.ifBlank { "未知歌曲" },
+            artist.ifBlank { "未知歌手" } + " - " + title.ifBlank { "未知歌曲" },
         )
 
         val connection = (URL(resolved.url).openConnection() as HttpURLConnection).apply {
@@ -110,39 +174,38 @@ internal object SongDownloader {
             val extension = sniffExtension(rawFile) ?: urlExtension
             val displayName = "$baseName.$extension"
             val mime = mimeOf(extension)
-            // 封面 + 歌词（原生优先，LX 兜底）；抓不到不阻断下载。
-            val lyrics = fetchLyrics(context, song)
-            val cover = fetchCover(song)
+            // 封面 + 歌词；抓不到不阻断下载。
+            val lyrics = fetchLyrics()
+            val cover = fetchCover(coverUrl)
             AudioTagWriter.write(
                 rawFile,
                 taggedFile,
                 extension,
                 DownloadTags(
-                    title = song.name,
-                    artist = song.artistText,
-                    album = song.albumName,
-                    durationMs = song.durationMs,
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    durationMs = durationMs,
                     lyrics = lyrics,
                     cover = cover?.first,
                     coverMime = cover?.second ?: "image/jpeg",
                 ),
             )
             onProgress(95)
-            val savedName = writeToLibrary(context, displayName, mime, song) { output ->
+            val savedName = writeToLibrary(
+                context, displayName, mime, title, artist, album, durationMs,
+            ) { output ->
                 taggedFile.inputStream().use { it.copyTo(output) }
             }
             if (lyrics.isNotBlank()) {
                 runCatching {
-                    writeSidecarLyrics(context, savedName, buildLrc(song, lyrics))
+                    writeSidecarLyrics(
+                        context, savedName,
+                        buildLrc(title, artist, album, durationMs, lyrics),
+                    )
                 }
             }
-            // 持久化下载记录（在线 id + 落盘文件名/目录），获取封面歌词
-            // 时按 id 直达原曲，不再靠搜索匹配。
-            runCatching {
-                DownloadRecordStore.record(
-                    context, song, savedName, downloadRelativePath(context),
-                )
-            }
+            recordDownload(savedName)
             onProgress(100)
             return Outcome.Saved(savedName)
         } finally {
@@ -156,7 +219,10 @@ internal object SongDownloader {
         context: Context,
         displayName: String,
         mime: String,
-        song: NeteaseSong,
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Long,
         write: (java.io.OutputStream) -> Unit,
     ): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -164,14 +230,14 @@ internal object SongDownloader {
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
                 put(MediaStore.Audio.Media.MIME_TYPE, mime)
-                put(MediaStore.Audio.Media.TITLE, song.name)
-                put(MediaStore.Audio.Media.ARTIST, song.artistText)
-                put(MediaStore.Audio.Media.ALBUM_ARTIST, song.artistText)
-                if (song.albumName.isNotBlank()) {
-                    put(MediaStore.Audio.Media.ALBUM, song.albumName)
+                put(MediaStore.Audio.Media.TITLE, title)
+                put(MediaStore.Audio.Media.ARTIST, artist)
+                put(MediaStore.Audio.Media.ALBUM_ARTIST, artist)
+                if (album.isNotBlank()) {
+                    put(MediaStore.Audio.Media.ALBUM, album)
                 }
-                if (song.durationMs > 0) {
-                    put(MediaStore.Audio.Media.DURATION, song.durationMs)
+                if (durationMs > 0) {
+                    put(MediaStore.Audio.Media.DURATION, durationMs)
                 }
                 put(
                     MediaStore.Audio.Media.RELATIVE_PATH,
@@ -255,8 +321,8 @@ internal object SongDownloader {
         }.getOrDefault("")
     }
 
-    private fun fetchCover(song: NeteaseSong): Pair<ByteArray, String>? {
-        var url = song.coverUrl?.takeIf { it.isNotBlank() } ?: return null
+    private fun fetchCover(coverUrl: String?): Pair<ByteArray, String>? {
+        var url = coverUrl?.takeIf { it.isNotBlank() } ?: return null
         if (url.startsWith("http://")) url = "https://" + url.removePrefix("http://")
         url = if (url.contains("param=")) {
             url.replace(Regex("param=[^&]*"), "param=800y800")
@@ -299,17 +365,23 @@ internal object SongDownloader {
         }.getOrNull()
     }
 
-    private fun buildLrc(song: NeteaseSong, lyrics: String): String {
+    private fun buildLrc(
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Long,
+        lyrics: String,
+    ): String {
         val header = StringBuilder()
-        if (!lyrics.contains("[ti:")) header.append("[ti:").append(song.name).append("]\n")
+        if (!lyrics.contains("[ti:")) header.append("[ti:").append(title).append("]\n")
         if (!lyrics.contains("[ar:")) {
-            header.append("[ar:").append(song.artistText).append("]\n")
+            header.append("[ar:").append(artist).append("]\n")
         }
-        if (song.albumName.isNotBlank() && !lyrics.contains("[al:")) {
-            header.append("[al:").append(song.albumName).append("]\n")
+        if (album.isNotBlank() && !lyrics.contains("[al:")) {
+            header.append("[al:").append(album).append("]\n")
         }
-        if (song.durationMs > 0 && !lyrics.contains("[length:")) {
-            val totalSeconds = song.durationMs / 1000
+        if (durationMs > 0 && !lyrics.contains("[length:")) {
+            val totalSeconds = durationMs / 1000
             header.append("[length:")
                 .append(String.format("%02d:%02d", totalSeconds / 60, totalSeconds % 60))
                 .append("]\n")
@@ -331,13 +403,34 @@ internal object SongDownloader {
                     collection,
                     MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " +
                         MediaStore.MediaColumns.RELATIVE_PATH + "=?",
-                    arrayOf(lrcName, relativePath),
+                    arrayOf(
+                        lrcName,
+                        if (relativePath.startsWith(Environment.DIRECTORY_DOWNLOADS)) {
+                            relativePath
+                        } else {
+                            Environment.DIRECTORY_DOWNLOADS + "/SmartisanMusic/"
+                        },
+                    ),
                 )
+            }
+            // MediaStore Files 集合只允许 Download/Documents 主目录，
+            // 音频在 Music/SmartisanMusic 时 .lrc 插入会被系统拒绝
+            // （Primary directory Music not allowed）。此时歌词落
+            // Download/SmartisanMusic，读取端 EmbeddedLyrics 同步兜底
+            // 查该目录；内嵌标签歌词不受影响。
+            val lrcRelativePath = if (relativePath.startsWith(
+                    Environment.DIRECTORY_DOWNLOADS,
+                )
+            ) {
+                relativePath
+            } else {
+                Environment.DIRECTORY_DOWNLOADS + "/SmartisanMusic"
             }
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, lrcName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                // text/plain 会让系统给 .lrc 追加 .txt 后缀，octet-stream 保原名。
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, lrcRelativePath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = resolver.insert(collection, values)

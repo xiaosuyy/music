@@ -245,6 +245,20 @@ class PlaybackService : MediaLibraryService() {
             if (nextIndex == C.INDEX_UNSET) return
             val nextItem = runCatching { playbackPlayer.getMediaItemAt(nextIndex) }.getOrNull()
                 ?: return
+            if (com.smartisan.music.data.lx.isChannelMediaItem(nextItem)) {
+                prewarmJob = serviceScope.launch(Dispatchers.IO) {
+                    delay(300L)
+                    val song = com.smartisan.music.data.lx.channelSongFromItem(nextItem)
+                        ?: com.smartisan.music.data.lx.ChannelSongStore
+                            .find(this@PlaybackService, nextItem.mediaId)
+                    if (song != null) {
+                        runCatching {
+                            OnlinePlaybackResolver.resolveChannel(this@PlaybackService, song)
+                        }
+                    }
+                }
+                return
+            }
             if (!isOnlineNeteaseMediaItem(nextItem)) return
             val songId = onlineNeteaseSongId(nextItem) ?: return
             prewarmJob = serviceScope.launch(Dispatchers.IO) {
@@ -258,7 +272,11 @@ class PlaybackService : MediaLibraryService() {
         override fun onPlayerError(error: PlaybackException) {
             val playbackPlayer = player ?: return
             val failedItem = playbackPlayer.currentMediaItem ?: return
-            if (!isOnlineNeteaseMediaItem(failedItem)) return
+            if (!isOnlineNeteaseMediaItem(failedItem) &&
+                !com.smartisan.music.data.lx.isChannelMediaItem(failedItem)
+            ) {
+                return
+            }
             val songId = onlineNeteaseSongId(failedItem)
             val httpCode = generateSequence(error.cause) { it.cause }
                 .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
@@ -453,6 +471,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         playbackSessionStateCoordinator = PlaybackSessionStateCoordinator(
+            context = this,
             player = exoPlayer,
             stateStore = playbackSessionStateStore,
             scope = serviceScope,

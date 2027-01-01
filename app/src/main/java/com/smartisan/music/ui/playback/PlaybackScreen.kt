@@ -76,6 +76,7 @@ import com.smartisan.music.playback.NowPlayingLyricsRepository
 import com.smartisan.music.playback.PlaybackSleepTimer
 import com.smartisan.music.playback.artworkRequestKey
 import com.smartisan.music.playback.cancelSleepTimer
+import com.smartisan.music.playback.actualStreamLabel
 import com.smartisan.music.playback.extractEmbeddedLyrics
 import com.smartisan.music.playback.setScratchSeekModeEnabled
 import com.smartisan.music.playback.startSleepTimer
@@ -533,6 +534,11 @@ fun PlaybackScreen(
     val currentIsExternalAudio = currentMediaItem?.isExternalAudioLaunchItem() == true
     val currentOnlineSongId =
         currentMediaItem?.takeIf(::isOnlineNeteaseMediaItem)?.let(::onlineNeteaseSongId)
+    // 渠道搜索歌曲：只能听和下载，爱心/收藏/百科/歌手专辑跳转全部关闭。
+    val currentIsChannel =
+        currentMediaItem?.let { com.smartisan.music.data.lx.isChannelMediaItem(it) } == true
+    val channelOrigins by com.smartisan.music.playback.OnlinePlaybackResolver
+        .channelOrigins.collectAsState()
     // 来源/音质标签只读实际解析结果：在线读解析链写入的 origins（原生实际
     // 档位/试听/LX 平台+协商档位/本地优先命中格式），尚未解析时只显示
     // 云音乐不编音质；本地读 MediaItem extras 的真实格式，拿不到只显示本地。
@@ -540,6 +546,8 @@ fun PlaybackScreen(
         if (currentOnlineSongId != null) {
             playbackOrigins[currentOnlineSongId]
                 ?: stringResource(R.string.playback_source_cloud)
+        } else if (currentIsChannel) {
+            channelOrigins[currentMediaId].orEmpty()
         } else {
             localOriginLabel(
                 mediaMetadata?.extras?.getString(
@@ -555,10 +563,10 @@ fun PlaybackScreen(
         !currentIsExternalAudio && !currentMediaId.isNullOrBlank() && currentMediaId in favoriteIds
     // 云歌曲爱心走网易云我喜欢（likedIds），本地走本地收藏，两边状态不混。
     val favoriteEnabled =
-        if (currentOnlineSongId != null) {
-            currentOnlineSongId in neteaseLikedIds
-        } else {
-            localFavoriteEnabled
+        when {
+            currentIsChannel -> false
+            currentOnlineSongId != null -> currentOnlineSongId in neteaseLikedIds
+            else -> localFavoriteEnabled
         }
     LaunchedEffect(currentOnlineSongId) {
         val songId = currentOnlineSongId ?: return@LaunchedEffect
@@ -650,9 +658,9 @@ fun PlaybackScreen(
         openArtistChoice(names.map { 0L to it })
     }
     val artistClickable =
-        currentOnlineSongId != null ||
+        !currentIsChannel && (currentOnlineSongId != null ||
             mediaMetadata?.artist?.toString()?.trim()
-                ?.takeIf { it.isNotEmpty() && !it.equals("<unknown>", ignoreCase = true) } != null
+                ?.takeIf { it.isNotEmpty() && !it.equals("<unknown>", ignoreCase = true) } != null)
     fun toggleArtistFollow(artistId: Long) {
         val followed = followedArtistIds ?: return
         if (artistId in followBusyIds) return
@@ -707,6 +715,8 @@ fun PlaybackScreen(
         context.toast(R.string.can_not_share_song)
     }
     fun toggleFavoriteCombined() {
+        // 渠道歌爱心已隐藏，这里只做静默兜底不拦截提示。
+        if (currentIsChannel) return
         val songId = currentOnlineSongId
         if (songId != null) {
             if (!neteaseSession.loggedIn) {
@@ -766,6 +776,30 @@ fun PlaybackScreen(
         }
     }
     val controllerTracks = controller?.currentTracks
+    // 真实音质：读播放器当前选中音轨 format 的 mime/codecs/码率，
+    // 不用请求档位（极高）冒充；拿不到实际值时在线/渠道不显示档位，
+    // 本地保留真实格式标签。
+    val actualQualityLabel =
+        controllerTracks?.groups
+            ?.firstOrNull { group ->
+                group.type == androidx.media3.common.C.TRACK_TYPE_AUDIO && group.isSelected
+            }
+            ?.let { group ->
+                (0 until group.length)
+                    .firstOrNull { group.isTrackSelected(it) }
+                    ?.let { group.getTrackFormat(it) }
+            }
+            ?.let { format ->
+                actualStreamLabel(
+                    format.sampleMimeType,
+                    format.codecs,
+                    format.bitrate,
+                    format.averageBitrate,
+                )
+            }
+    val displayOriginLabel =
+        actualQualityLabel
+            ?: if (currentOnlineSongId == null && !currentIsChannel) originLabel else ""
     val trackLyrics =
         remember(state.mediaItem?.mediaId, controllerTracks) {
             val item = state.mediaItem
@@ -935,7 +969,12 @@ fun PlaybackScreen(
             remember(maxWidth, maxHeight) {
                 mutableStateOf<Dp?>(null)
             }
-        val stageHeight = (maxWidth * 1.055f).coerceAtMost(maxHeight * 0.54f)
+        // 矮屏（如 360x640dp）舞台按高度收紧：否则弹性间距归零后
+        // 唱针压顶部渠道字、底排歌词/定时/更多被裁掉。
+        val isShortScreen = maxHeight < 700.dp
+        val stageHeight = (maxWidth * 1.055f).coerceAtMost(
+            maxHeight * if (maxHeight < 700.dp) 0.48f else 0.54f,
+        )
         val bottomControlsMinimumWidth = PlaybackBottomControlsMinimumWidth.coerceAtMost(maxWidth)
         val bottomControlsWidth =
             turntableWidth?.coerceIn(bottomControlsMinimumWidth, maxWidth) ?: maxWidth
@@ -966,9 +1005,26 @@ fun PlaybackScreen(
                 lyricsPage = currentVisualPage == PlaybackVisualPage.Lyrics,
                 title = title,
                 artist = artist,
-                sourceName = currentMediaItem?.let { queueSourceName(context, it) },
+                // 顶部居中显示搜索渠道文字（无图标）：渠道歌显示渠道代码，
+                // 默认渠道在线歌显示「默认」，本地歌保留原来源名。
+                sourceName = when {
+                    currentIsChannel -> currentMediaItem?.let {
+                        com.smartisan.music.data.lx.channelSongFromItem(it)?.source
+                            ?: it.mediaMetadata.extras?.getString(
+                                com.smartisan.music.data.lx.ChannelSourceKey,
+                            )
+                            ?: it.requestMetadata.extras?.getString(
+                                com.smartisan.music.data.lx.ChannelSourceKey,
+                            )
+                            ?: com.smartisan.music.data.lx.ChannelSongStore
+                                .find(context, it.mediaId)?.source
+                    }?.uppercase()
+                    currentOnlineSongId != null -> "默认"
+                    else -> currentMediaItem?.let { queueSourceName(context, it) }
+                },
                 modeLabel = playbackModeLabel(state.repeatMode, state.shuffleEnabled),
-                shareEnabled = currentMediaItem != null,
+                shareEnabled = currentMediaItem != null && !currentIsChannel,
+                showShare = !currentIsChannel,
                 onCollapse = onCollapse,
                 onShareClick = ::shareCurrent,
                 artistFollowed = artistFollowed,
@@ -983,8 +1039,17 @@ fun PlaybackScreen(
                         .height(stageHeight)
                         .padding(top = PlaybackVisualStageTopPadding)
                         .graphicsLayer {
+                            // 唱针+唱片整体上移一个爱心图标高（24dp），相对位置不变。
+                            // 矮屏弹性间距不足，上移收紧免得唱针压顶部来源字。
+                            val coverLiftPx =
+                                if (currentVisualPage == PlaybackVisualPage.Cover) {
+                                    (if (isShortScreen) 6.dp else 24.dp).toPx()
+                                } else {
+                                    0f
+                                }
                             translationY =
-                                (1f - turntableEntranceProgress) * screenHeightPx.toFloat()
+                                (1f - turntableEntranceProgress) *
+                                    screenHeightPx.toFloat() - coverLiftPx
                         },
                 contentAlignment = Alignment.Center,
             ) {
@@ -1169,7 +1234,7 @@ fun PlaybackScreen(
                     listOfNotNull(
                             mediaMetadata?.albumTitle?.toString()?.takeIf { it.isNotBlank() },
                             artist.takeIf { it.isNotBlank() },
-                            originLabel,
+                            displayOriginLabel.takeIf { it.isNotBlank() },
                             formatPlaybackTime(durationMs).takeIf { durationMs > 0L },
                         )
                         .joinToString(" · ")
@@ -1184,13 +1249,15 @@ fun PlaybackScreen(
                         if (enabled) R.string.screen_light_on else R.string.screen_light_off
                     )
                 },
-                onWikiClick = { showSongWiki = true },
+                onWikiClick = { if (!currentIsChannel) showSongWiki = true },
                 onMoreClick = { showMorePanel = true },
+                showFavorite = !currentIsChannel,
+                showWiki = !currentIsChannel,
             )
             PlaybackFigureProgress(
                 durationMs = durationMs,
                 positionMs = displayPositionMs,
-                centerLabel = originLabel,
+                centerLabel = displayOriginLabel,
                 onSeek = { positionMs -> controller?.seekTo(positionMs) },
             )
             // 控制行居于进度条与底排正中间：上下弹性间距均分。
@@ -1289,12 +1356,7 @@ fun PlaybackScreen(
                     }
                     .map { name -> PlaybackMoreArtist(id = 0L, name = name, followed = null) }
             }
-        val moreQualityValue =
-            if (currentOnlineSongId != null) {
-                playbackOrigins[currentOnlineSongId]
-            } else {
-                originLabel
-            }
+        val moreQualityValue = displayOriginLabel.takeIf { it.isNotBlank() }
         val moreInfoRows = buildList {
             add("歌名" to title)
             onlineSongDetail?.alias?.takeIf { it.isNotBlank() }?.let { add("别名" to it) }
@@ -1313,6 +1375,16 @@ fun PlaybackScreen(
                 add(
                     "来源" to
                         (currentMediaItem?.let(::onlineSourceName) ?: "网易云音乐"),
+                )
+            } else if (currentIsChannel) {
+                add(
+                    "来源" to (
+                        currentMediaItem?.let {
+                            com.smartisan.music.data.lx.channelSongFromItem(it)?.source
+                                ?: com.smartisan.music.data.lx.ChannelSongStore
+                                    .find(context, it.mediaId)?.source
+                        }?.uppercase() ?: "渠道"
+                        ),
                 )
             } else {
                 mediaMetadata?.releaseYear?.takeIf { it > 0 }?.let {
@@ -1352,8 +1424,18 @@ fun PlaybackScreen(
                     infoRows = moreInfoRows,
                     sleepTimerActive = sleepTimerState.isActive,
                     sleepTimerRemainingMs = sleepTimerState.remainingMs,
-                    collectEnabled = !currentIsExternalAudio && currentMediaItem != null,
-                    shareEnabled = currentMediaItem != null,
+                    collectEnabled = !currentIsExternalAudio && !currentIsChannel &&
+                        currentMediaItem != null,
+                    channelSong = if (currentIsChannel) {
+                        currentMediaItem?.let {
+                            com.smartisan.music.data.lx.channelSongFromItem(it)
+                        } ?: currentMediaId?.let {
+                            com.smartisan.music.data.lx.ChannelSongStore.find(context, it)
+                        }
+                    } else {
+                        null
+                    },
+                    shareEnabled = currentMediaItem != null && !currentIsChannel,
                     playbackSpeed = playbackSpeed,
                 ),
             moreCallbacks =

@@ -121,6 +121,8 @@ internal data class PlaybackMoreSheetModel(
     val sleepTimerRemainingMs: Long,
     val collectEnabled: Boolean,
     val shareEnabled: Boolean,
+    /** 渠道搜索歌曲：只能播放/下载，收藏/百科/歌手/专辑行不显示。 */
+    val channelSong: com.smartisan.music.data.lx.ChannelSong? = null,
     /** 当前实际播放倍速（状态持有，点选实时刷新）。 */
     val playbackSpeed: Float = 1f,
 )
@@ -216,6 +218,20 @@ internal fun PlaybackMoreSheet(
     }
 
     fun download() {
+        val channel = model.channelSong
+        if (channel != null) {
+            val added = com.smartisan.music.data.online.DownloadManager
+                .enqueueChannel(context, listOf(channel))
+            toast(
+                if (added > 0) {
+                    "已加入下载队列，可在「我的-下载」查看进度"
+                } else {
+                    "这首歌已下载或已在下载队列中，未重复下载"
+                },
+            )
+            callbacks.onDismissRequest()
+            return
+        }
         val target = song
         if (target == null) {
             toast("暂未获取到歌曲信息")
@@ -249,7 +265,7 @@ internal fun PlaybackMoreSheet(
         Column(
             Modifier.align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .fillMaxHeight(0.86f)
+                .fillMaxHeight(if (model.channelSong != null) 0.62f else 0.86f)
                 .graphicsLayer {
                     translationY = size.height * (1f - fraction.value) + dragOffsetPx
                 }
@@ -372,18 +388,22 @@ internal fun PlaybackMoreSheet(
                         )
                     }
                 }
+                // 渠道歌快捷区：下载+下一首播放并排（收藏/分享/推荐隐藏），
+                // 不再只剩下载居中孤悬；行列表不再重复这两项。
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    MoreQuickAction(
-                        glyph = MoreGlyph.Collect,
-                        label = "收藏",
-                        enabled = model.collectEnabled,
-                        modifier = Modifier.weight(1f),
-                        onClick = ::collect,
-                    )
-                    if (model.onlineSongId != null) {
+                    if (model.channelSong == null) {
+                        MoreQuickAction(
+                            glyph = MoreGlyph.Collect,
+                            label = "收藏",
+                            enabled = model.collectEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = ::collect,
+                        )
+                    }
+                    if (model.onlineSongId != null || model.channelSong != null) {
                         MoreQuickAction(
                             glyph = MoreGlyph.Download,
                             label = "下载",
@@ -392,13 +412,24 @@ internal fun PlaybackMoreSheet(
                             onClick = ::download,
                         )
                     }
-                    MoreQuickAction(
-                        glyph = MoreGlyph.Share,
-                        label = "分享",
-                        enabled = model.shareEnabled,
-                        modifier = Modifier.weight(1f),
-                        onClick = callbacks.onShareClick,
-                    )
+                    if (model.channelSong != null) {
+                        MoreQuickAction(
+                            glyph = MoreGlyph.Next,
+                            label = "下一首播放",
+                            enabled = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = callbacks.onPlayNextClick,
+                        )
+                    }
+                    if (model.channelSong == null) {
+                        MoreQuickAction(
+                            glyph = MoreGlyph.Share,
+                            label = "分享",
+                            enabled = model.shareEnabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = callbacks.onShareClick,
+                        )
+                    }
                     if (model.onlineSongId != null) {
                         MoreQuickAction(
                             glyph = MoreGlyph.Recommend,
@@ -428,6 +459,7 @@ internal fun PlaybackMoreSheet(
                 onSpeedClick = { speedVisible = true },
                 lyricsFontSizeSp = playbackSettings.lyricsFontSizeSp,
                 onLyricsSizeClick = { lyricsSizeVisible = true },
+                onDownload = ::download,
             )
             LazyColumn(
                 Modifier.fillMaxWidth()
@@ -551,8 +583,9 @@ private fun buildMoreSheetRows(
     onSpeedClick: () -> Unit,
     lyricsFontSizeSp: Float,
     onLyricsSizeClick: () -> Unit,
+    onDownload: () -> Unit = {},
 ): List<MoreSheetRowData> = buildList {
-    if (!model.albumName.isNullOrBlank()) {
+    if (model.channelSong == null && !model.albumName.isNullOrBlank()) {
         add(
             MoreSheetRowData(
                 key = "album",
@@ -562,7 +595,7 @@ private fun buildMoreSheetRows(
             ),
         )
     }
-    model.artists.forEach { artist ->
+    (if (model.channelSong == null) model.artists else emptyList()).forEach { artist ->
         add(
             MoreSheetRowData(
                 key = "artist-" + artist.id + "-" + artist.name,
@@ -574,14 +607,16 @@ private fun buildMoreSheetRows(
             ),
         )
     }
-    add(
-        MoreSheetRowData(
-            key = "info",
-            glyph = MoreGlyph.Info,
-            label = "查看歌曲百科",
-            onClick = onInfoClick,
-        ),
-    )
+    if (model.channelSong == null) {
+        add(
+            MoreSheetRowData(
+                key = "info",
+                glyph = MoreGlyph.Info,
+                label = "查看歌曲百科",
+                onClick = onInfoClick,
+            ),
+        )
+    }
     add(
         MoreSheetRowData(
             key = "quality",
@@ -634,27 +669,32 @@ private fun buildMoreSheetRows(
             glyph = MoreGlyph.Lyrics,
             label = "歌词大小",
             trailing = formatLyricsFontSize(lyricsFontSizeSp) + " ›",
-            active = lyricsFontSizeSp != LyricsFontSizeDefaultSp,
+            // 字号值已在右侧显示，不再整行染红（像异常选中态）；默认/渠道一致。
+            active = false,
             onClick = onLyricsSizeClick,
         ),
     )
-    add(
-        MoreSheetRowData(
-            key = "add-to-playlist",
-            glyph = MoreGlyph.Playlist,
-            label = "收藏到歌单",
-            enabled = model.collectEnabled,
-            onClick = onCollect,
-        ),
-    )
-    add(
-        MoreSheetRowData(
-            key = "play-next",
-            glyph = MoreGlyph.Next,
-            label = "下一首播放",
-            onClick = callbacks.onPlayNextClick,
-        ),
-    )
+    if (model.channelSong == null) {
+        add(
+            MoreSheetRowData(
+                key = "add-to-playlist",
+                glyph = MoreGlyph.Playlist,
+                label = "收藏到歌单",
+                enabled = model.collectEnabled,
+                onClick = onCollect,
+            ),
+        )
+    }
+    if (model.channelSong == null) {
+        add(
+            MoreSheetRowData(
+                key = "play-next",
+                glyph = MoreGlyph.Next,
+                label = "下一首播放",
+                onClick = callbacks.onPlayNextClick,
+            ),
+        )
+    }
 }
 
 @Composable

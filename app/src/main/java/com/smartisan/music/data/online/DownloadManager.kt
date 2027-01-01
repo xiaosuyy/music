@@ -24,6 +24,8 @@ internal object DownloadManager {
     data class Task(
         val taskId: Long,
         val song: NeteaseSong,
+        /** 渠道搜索歌曲（非空时取链走多脚本竞速，song 仅作展示行数据）。 */
+        val channelSong: com.smartisan.music.data.lx.ChannelSong? = null,
         val state: State = State.Waiting,
         /** 0..100，-1 总长未知。 */
         val progress: Int = 0,
@@ -84,6 +86,90 @@ internal object DownloadManager {
                     current.filter { it.taskId !in failedTaskIds } +
                         fresh.map {
                             Task(taskId = nextId++, song = it, qualityLabel = quality)
+                        }
+                }
+                added = fresh.size
+            }
+        }
+        if (pausedToResume.isNotEmpty()) resume(context, pausedToResume)
+        if (added > 0) schedule()
+        return added
+    }
+
+    /**
+     * 渠道歌曲入队：按渠道 mediaId 去重（等待/下载/已完成不重复建任务，
+     * 暂停中自动继续，失败清旧行重下）；本地已有同名同歌手同时长不重复下。
+     */
+    fun enqueueChannel(
+        context: Context,
+        songs: List<com.smartisan.music.data.lx.ChannelSong>,
+    ): Int {
+        ensureInit(context)
+        com.smartisan.music.data.lx.ChannelSongStore.remember(context, songs)
+        val distinct = songs.distinctBy { it.mediaId }
+        val localTitles = alreadyLocalSongIds(
+            distinct.map {
+                NeteaseSong(
+                    id = 0L, name = it.name, artistText = it.singer,
+                    albumName = it.albumName, durationMs = it.durationMs,
+                )
+            },
+        )
+        // alreadyLocalSongIds 按 id 返回，渠道歌 id 恒 0：改按标题判定是否本地已有。
+        val localExisting = if (localTitles.isNotEmpty()) {
+            distinct.filter { song ->
+                alreadyLocalSongIds(
+                    listOf(
+                        NeteaseSong(
+                            id = 1L, name = song.name, artistText = song.singer,
+                            albumName = song.albumName, durationMs = song.durationMs,
+                        ),
+                    ),
+                ).isNotEmpty()
+            }.map { it.mediaId }.toSet()
+        } else {
+            emptySet()
+        }
+        var added = 0
+        var pausedToResume: List<Long> = emptyList()
+        synchronized(this) {
+            val existing = _tasks.value.filter { task ->
+                task.channelSong != null &&
+                    distinct.any { it.mediaId == task.channelSong.mediaId }
+            }
+            pausedToResume = existing
+                .filter { it.state == State.Paused }
+                .map { it.taskId }
+            val duplicateIds = existing
+                .filter { it.state != State.Failed }
+                .mapNotNull { it.channelSong?.mediaId }
+                .toSet()
+            val failedTaskIds = existing
+                .filter { it.state == State.Failed }
+                .map { it.taskId }
+                .toSet()
+            val fresh = distinct.filter {
+                it.mediaId !in duplicateIds && it.mediaId !in localExisting
+            }
+            if (failedTaskIds.isNotEmpty() || fresh.isNotEmpty()) {
+                val quality = com.smartisan.music.data.settings
+                    .AudioSourceSettingsStore(context).current().quality.label
+                _tasks.update { current ->
+                    current.filter { it.taskId !in failedTaskIds } +
+                        fresh.map { channel ->
+                            Task(
+                                taskId = nextId++,
+                                song = NeteaseSong(
+                                    id = 0L,
+                                    name = channel.name,
+                                    artistText = channel.singer,
+                                    albumName = channel.albumName,
+                                    coverUrl = channel.coverUrl,
+                                    durationMs = channel.durationMs,
+                                ),
+                                channelSong = channel,
+                                qualityLabel = quality,
+                            )
                         }
                 }
                 added = fresh.size
@@ -233,7 +319,30 @@ internal object DownloadManager {
         // 同一任务不会被重复启动。
         val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                val outcome = SongDownloader.download(
+                val outcome = if (task.channelSong != null) {
+                    SongDownloader.downloadChannel(
+                        context,
+                        task.channelSong,
+                        onResolvedQuality = { quality ->
+                            updateTask(task.taskId) { it.copy(qualityLabel = quality) }
+                        },
+                        onProgress = { percent ->
+                            if (synchronized(this@DownloadManager) {
+                                    task.taskId in pauseRequested
+                                }
+                            ) {
+                                throw PauseSignal()
+                            }
+                            updateTask(task.taskId) {
+                                if (it.state == State.Downloading) {
+                                    it.copy(progress = percent)
+                                } else {
+                                    it
+                                }
+                            }
+                        },
+                    )
+                } else SongDownloader.download(
                     context,
                     task.song,
                     onResolvedQuality = { quality ->

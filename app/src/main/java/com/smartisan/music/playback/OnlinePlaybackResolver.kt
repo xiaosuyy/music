@@ -6,7 +6,13 @@ import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.ResolvingDataSource
+import com.smartisan.music.data.lx.ChannelSong
+import com.smartisan.music.data.lx.ChannelSongStore
 import com.smartisan.music.data.lx.CrossPlatformSearch
+import com.smartisan.music.data.lx.SearchableChannelSources
+import com.smartisan.music.data.lx.channelMediaId
+import com.smartisan.music.data.lx.channelSongFromItem
+import com.smartisan.music.data.lx.isChannelMediaItem
 import com.smartisan.music.data.lx.LxRuntime
 import com.smartisan.music.data.lx.LxScriptStore
 import com.smartisan.music.data.meting.MetingResolver
@@ -58,6 +64,11 @@ internal object OnlinePlaybackResolver {
 
     /** 每首在线歌曲最近一次实际解析来源/音质（本地格式/原生实际档位/试听/LX 平台+协商档位），播放页标签用。 */
     val origins: StateFlow<Map<Long, String>> = originsState
+
+    private val channelOriginsState = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** 渠道歌曲 mediaId → 实际解析来源/音质标签（播放页用）。 */
+    val channelOrigins: StateFlow<Map<String, String>> = channelOriginsState
 
     private fun recordOrigin(songId: Long, origin: String) {
         // 并发下载/播放同时写时用 update 原子合并，不丢更新。
@@ -396,6 +407,227 @@ internal object OnlinePlaybackResolver {
         return resolved
     }
 
+
+    /**
+     * 搜索页可切换渠道：已启用 LX 脚本 inited 实际声明 ∩ 有真实搜索实现的
+     * 渠道（kw/kg/tx/mg），按固定顺序。脚本未声明/未启用就不显示，不猜渠道。
+     * 同步加载脚本运行时（可能慢），调用方放 IO 线程。
+     */
+    fun availableSearchChannels(context: Context): List<String> {
+        val settings = AudioSourceSettingsStore(context).current()
+        if (settings.enabledScriptIds.isEmpty()) return emptyList()
+        val store = LxScriptStore(context)
+        val infosById = store.list().associateBy { it.id }
+        val declared = mutableSetOf<String>()
+        settings.enabledScriptIds.forEach { id ->
+            val info = infosById[id] ?: return@forEach
+            val source = store.source(id) ?: return@forEach
+            runCatching { LxRuntime.session(id, source, info.metadata) }
+                .getOrNull()
+                ?.let { declared += it.declaredSources() }
+        }
+        return SearchableChannelSources.filter { it in declared }
+    }
+
+    /**
+     * 渠道歌曲取链：与现有播放竞速一致——所有已启用 LX 脚本并行竞速，
+     * 首个完整可用链接胜出。搜索渠道只决定搜哪里的歌，不限定取链脚本：
+     * 每个脚本先用歌曲所属渠道直达（声明了该渠道时），同时跨其他已声明
+     * 渠道按歌名/歌手/时长搜索候选竞速（自动换源恒开时）。
+     */
+    fun resolveChannel(
+        context: Context,
+        song: ChannelSong,
+        forDownload: Boolean = false,
+    ): Resolved {
+        val settings = AudioSourceSettingsStore(context).current()
+        val cacheKey =
+            "channel|${song.mediaId}|${settings.quality.level}|" +
+                settings.enabledScriptIds.joinToString(",")
+        cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
+            channelOriginsState.update { origins -> origins + (song.mediaId to it.resolved.origin) }
+            return it.resolved
+        }
+        val lock = resolveLocks.computeIfAbsent(cacheKey) { Any() }
+        return synchronized(lock) {
+            cache[cacheKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let {
+                channelOriginsState.update { origins ->
+                    origins + (song.mediaId to it.resolved.origin)
+                }
+                return@synchronized it.resolved
+            }
+            if (!forDownload &&
+                !PlaybackDownloadSettingsStore.mobileNetworkPlayback(context) &&
+                PlaybackDownloadSettingsStore.isOnCellular(context)
+            ) {
+                throw IOException("已关闭使用移动网络播放")
+            }
+            val store = LxScriptStore(context)
+            val infosById = store.list().associateBy { it.id }
+            val enabledScripts = settings.enabledScriptIds.mapNotNull { infosById[it] }
+            if (enabledScripts.isEmpty()) {
+                throw IOException("未启用脚本，无法播放该渠道歌曲")
+            }
+            val deadlineMs = System.currentTimeMillis() + ResolveDeadlineMs
+            val reasons = mutableListOf<String>()
+            val racers = enabledScripts.map { script ->
+                script to {
+                    lastLxError.set(null)
+                    val result = runCatching {
+                        resolveChannelViaLx(
+                            context, script.id, song,
+                            settings.autoFallback, settings.quality.lxQuality, deadlineMs,
+                        )
+                    }.getOrNull()
+                    result to lastLxError.get()
+                }
+            }
+            val executor = java.util.concurrent.Executors.newFixedThreadPool(racers.size) { task ->
+                Thread(task, "channel-source-race").apply { isDaemon = true }
+            }
+            try {
+                val completion = java.util.concurrent.ExecutorCompletionService<
+                    Pair<com.smartisan.music.data.lx.LxScriptInfo, Pair<Resolved?, String?>>,
+                >(executor)
+                val futures = racers.map { (script, attempt) ->
+                    completion.submit(java.util.concurrent.Callable { script to attempt() })
+                }
+                var remaining = futures.size
+                while (remaining > 0) {
+                    val waitMs = deadlineMs - System.currentTimeMillis()
+                    if (waitMs <= 0L) break
+                    val completed = completion.poll(
+                        waitMs, java.util.concurrent.TimeUnit.MILLISECONDS,
+                    ) ?: break
+                    remaining--
+                    val (script, outcome) = runCatching { completed.get() }.getOrNull()
+                        ?: continue
+                    val resolved = outcome.first
+                    if (resolved != null) {
+                        futures.forEach { it.cancel(true) }
+                        channelOriginsState.update {
+                            it + (song.mediaId to resolved.origin)
+                        }
+                        return@synchronized remember(cacheKey, resolved, LxCacheTtlMs)
+                    }
+                    reasons += "LX「${script.displayName}」未返回可用地址" +
+                        (outcome.second?.let { "（$it）" } ?: "")
+                }
+                futures.forEach { it.cancel(true) }
+            } finally {
+                executor.shutdownNow()
+            }
+            throw IOException(
+                reasons.ifEmpty { listOf("无法播放该渠道歌曲") }.joinToString("；"),
+            )
+        }
+    }
+
+    /** 单脚本内：所属渠道直达与跨渠道候选并行竞速（与 resolveViaLx 同构）。 */
+    private fun resolveChannelViaLx(
+        context: Context,
+        scriptId: String,
+        song: ChannelSong,
+        autoFallback: Boolean,
+        lxQuality: String,
+        deadlineMs: Long,
+    ): Resolved? {
+        val store = LxScriptStore(context)
+        val info = store.list().firstOrNull { it.id == scriptId } ?: return null
+        val source = store.source(scriptId) ?: return null
+        fun runtimeFor(lane: String) = LxRuntime.session(scriptId, source, info.metadata, lane)
+        val baseRuntime = runtimeFor(song.source)
+        val attempts = mutableListOf<() -> Resolved?>()
+        if (baseRuntime.supportsSource(song.source) &&
+            baseRuntime.supportsAction(song.source, "musicUrl")
+        ) {
+            attempts += {
+                callMusicUrl(
+                    baseRuntime, song.source, lxQuality, song.musicInfo, song.durationMs,
+                )
+            }
+        }
+        if (autoFallback && song.name.isNotBlank()) {
+            val sources = SearchableChannelSources.filter {
+                it != song.source &&
+                    baseRuntime.supportsSource(it) &&
+                    baseRuntime.supportsAction(it, "musicUrl")
+            }
+            if (sources.isNotEmpty()) {
+                attempts += {
+                    val candidates = CrossPlatformSearch.searchAll(
+                        song.name, song.singer, song.durationMs, sources,
+                    )
+                    raceCandidates(candidates.take(MaxCrossAttempts), deadlineMs) { candidate ->
+                        callMusicUrl(
+                            runtimeFor(candidate.source), candidate.source, lxQuality,
+                            candidate.musicInfo, song.durationMs, crossSource = true,
+                        )
+                    }
+                }
+            }
+        }
+        if (attempts.isEmpty()) return null
+        if (attempts.size == 1) return attempts.first()()
+        return raceCandidates(attempts, deadlineMs) { it() }
+    }
+
+    /** 渠道歌曲歌词：已启用脚本中声明了该渠道 lyric 的并行竞速，无声明返回 null。 */
+    fun resolveChannelLyricViaLx(context: Context, song: ChannelSong): Pair<String, String>? {
+        val settings = AudioSourceSettingsStore(context).current()
+        if (settings.enabledScriptIds.isEmpty()) return null
+        val store = LxScriptStore(context)
+        val infosById = store.list().associateBy { it.id }
+        val scripts = settings.enabledScriptIds.mapNotNull { infosById[it] }
+        fun tryScript(
+            info: com.smartisan.music.data.lx.LxScriptInfo,
+        ): Pair<String, String>? = runCatching {
+            val source = store.source(info.id) ?: return@runCatching null
+            val runtime = LxRuntime.session(info.id, source, info.metadata, song.source)
+            if (!runtime.supportsSource(song.source) ||
+                !runtime.supportsAction(song.source, "lyric")
+            ) {
+                return@runCatching null
+            }
+            when (val result = runtime.callAction("lyric", song.source, "128k", song.musicInfo)) {
+                is String -> result.takeIf { it.isNotBlank() }?.let { it to "" }
+                is Map<*, *> -> {
+                    val lyric = result["lyric"]?.toString().orEmpty()
+                    val tlyric =
+                        (result["tlyric"] ?: result["translation"])?.toString().orEmpty()
+                    lyric.takeIf { it.isNotBlank() }?.let { it to tlyric }
+                }
+                else -> null
+            }
+        }.getOrNull()
+        if (scripts.isEmpty()) return null
+        if (scripts.size == 1) return tryScript(scripts.first())
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(scripts.size) { task ->
+            Thread(task, "channel-lyric-race").apply { isDaemon = true }
+        }
+        return try {
+            val completion =
+                java.util.concurrent.ExecutorCompletionService<Pair<String, String>?>(executor)
+            val futures = scripts.map { info ->
+                completion.submit(java.util.concurrent.Callable { tryScript(info) })
+            }
+            var remaining = futures.size
+            var winner: Pair<String, String>? = null
+            while (remaining > 0 && winner == null) {
+                val completed = completion.take()
+                remaining--
+                winner = runCatching { completed.get() }.getOrNull()
+            }
+            futures.forEach { it.cancel(true) }
+            winner
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
     private fun resolveViaLx(
         context: Context,
         scriptId: String,
@@ -656,6 +888,14 @@ internal object OnlinePlaybackResolver {
     private const val MaxCrossAttempts = 4
 }
 
+/** 渠道歌曲 URI（lxchannel://<source>/<songMid>）解析，非渠道返回 null。 */
+internal fun channelUriSong(uri: Uri): Pair<String, String>? {
+    if (uri.scheme != com.smartisan.music.data.lx.ChannelUriScheme) return null
+    val source = uri.host?.takeIf { it.isNotBlank() } ?: return null
+    val songMid = uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
+    return source to songMid
+}
+
 /** 是否网易 outer/url（解析链只拦截它，本地/其它 URL 原样放行）。 */
 internal fun outerUrlSongId(uri: Uri): Long? {
     if (uri.host != "music.163.com") return null
@@ -675,6 +915,18 @@ internal fun resolvingOnlineDataSourceFactory(
 ): ResolvingDataSource.Factory {
     val appContext = context.applicationContext
     return ResolvingDataSource.Factory(upstream) { dataSpec ->
+        channelUriSong(dataSpec.uri)?.let { (source, songMid) ->
+            val mediaId = channelMediaId(source, songMid)
+            val song = OnlineQueueSnapshot.channelSong(mediaId)
+                ?: ChannelSongStore.find(appContext, mediaId)
+                ?: throw IOException("渠道歌曲信息已失效，请重新搜索播放")
+            val resolved = OnlinePlaybackResolver.resolveChannel(appContext, song)
+            return@Factory dataSpec
+                .buildUpon()
+                .setUri(Uri.parse(resolved.url))
+                .setHttpRequestHeaders(resolved.headers)
+                .build()
+        }
         val songId = outerUrlSongId(dataSpec.uri) ?: return@Factory dataSpec
         val resolved = OnlinePlaybackResolver.resolve(appContext, songId, itemProvider(songId))
         dataSpec
@@ -694,6 +946,9 @@ internal object OnlineQueueSnapshot {
     @Volatile
     private var items: Map<Long, MediaItem> = emptyMap()
 
+    @Volatile
+    private var channelSongs: Map<String, ChannelSong> = emptyMap()
+
     /** 只能在主线程调用（Player 监听回调）。 */
     fun refresh(player: androidx.media3.common.Player) {
         val map = HashMap<Long, MediaItem>()
@@ -704,7 +959,17 @@ internal object OnlineQueueSnapshot {
             }
         }
         items = map
+        val channels = HashMap<String, ChannelSong>()
+        for (index in 0 until player.mediaItemCount) {
+            val item = player.getMediaItemAt(index)
+            if (isChannelMediaItem(item)) {
+                channelSongFromItem(item)?.let { channels[item.mediaId] = it }
+            }
+        }
+        channelSongs = channels
     }
 
     fun item(songId: Long): MediaItem? = items[songId]
+
+    fun channelSong(mediaId: String): ChannelSong? = channelSongs[mediaId]
 }

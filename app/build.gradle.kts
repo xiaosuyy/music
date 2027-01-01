@@ -21,8 +21,8 @@ android {
         applicationId = "ro.music"
         minSdk = 27
         targetSdk = 36
-        versionCode = 77
-        versionName = "0.3.7.64"
+        versionCode = 82
+        versionName = "0.3.7.69"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

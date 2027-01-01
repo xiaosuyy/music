@@ -277,7 +277,11 @@ internal fun PlaybackQueueLayer(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            QueueBottomButton(
+            // 渠道歌队列无心动模式（只能听和下载），隐藏后智能过渡占满。
+            if (snapshot.current?.mediaId?.startsWith(
+                    com.smartisan.music.data.lx.ChannelMediaIdPrefix,
+                ) != true
+            ) QueueBottomButton(
                 text = stringResource(R.string.intelligence_mode),
                 glyph = QueueGlyph.HeartSpark,
                 active = heartModeEnabled,

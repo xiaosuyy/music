@@ -269,6 +269,8 @@ internal fun PlaybackFigureTopBar(
     sourceName: String?,
     modeLabel: String,
     shareEnabled: Boolean,
+    /** 渠道歌只能听和下载：分享入口直接隐藏，不展示再拦截。 */
+    showShare: Boolean = true,
     onCollapse: () -> Unit,
     onShareClick: () -> Unit,
     artistFollowed: Boolean? = null,
@@ -365,7 +367,7 @@ internal fun PlaybackFigureTopBar(
                 onClick = onCollapse,
             )
             Spacer(Modifier.weight(1f))
-            FigureIconButton(
+            if (showShare) FigureIconButton(
                 icon = DetailIcon.Share,
                 description = stringResource(R.string.share),
                 color = Color.White.copy(alpha = if (shareEnabled) 0.92f else 0.35f),
@@ -406,12 +408,19 @@ internal fun PlaybackFigureInfoArea(
     onKeepAwakeClick: () -> Unit,
     onWikiClick: () -> Unit,
     onMoreClick: () -> Unit,
+    /** 渠道歌只能听和下载：爱心/百科直接隐藏，排版自动补位。 */
+    showFavorite: Boolean = true,
+    showWiki: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier.fillMaxWidth().height(58.dp).padding(horizontal = 20.dp)) {
         if (!lyricsPage) {
             Column(
-                Modifier.align(Alignment.CenterStart).fillMaxWidth().padding(end = 92.dp)
+                Modifier.align(Alignment.CenterStart).fillMaxWidth()
+                    .padding(
+                        end = ((if (showFavorite) 40 else 0) +
+                            (if (commentsEnabled) 40 else 0) + 12).dp,
+                    )
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     BasicText(
@@ -510,7 +519,7 @@ internal fun PlaybackFigureInfoArea(
                 Modifier.align(Alignment.CenterEnd),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                FigureIconButton(
+                if (showFavorite) FigureIconButton(
                     icon = DetailIcon.Heart,
                     description =
                         stringResource(
@@ -543,8 +552,26 @@ internal fun PlaybackFigureInfoArea(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // 歌曲百科药丸：直接进百科页，不绕更多弹层。
-                    Box(
+                    // 歌曲百科药丸：直接进百科页，不绕更多弹层。渠道歌隐藏，
+                    // 改显歌曲信息药丸补位，不留空洞。
+                    if (!showWiki && !songInfoText.isNullOrBlank()) {
+                        Box(
+                            Modifier.clip(RoundedCornerShape(14.dp))
+                                .background(Color.White.copy(alpha = 0.14f))
+                                .padding(horizontal = 18.dp, vertical = 12.dp)
+                        ) {
+                            BasicText(
+                                songInfoText,
+                                style = TextStyle(
+                                    fontSize = 12.sp,
+                                    color = Color.White.copy(alpha = 0.92f),
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (showWiki) Box(
                         Modifier.clip(RoundedCornerShape(14.dp))
                             .background(Color.White.copy(alpha = 0.14f))
                             .clickable(
@@ -565,7 +592,9 @@ internal fun PlaybackFigureInfoArea(
                             maxLines = 1,
                         )
                     }
-                    Spacer(Modifier.width(8.dp))
+                    if (showWiki || !songInfoText.isNullOrBlank()) {
+                        Spacer(Modifier.width(8.dp))
+                    }
                     if (hasTranslation) {
                         Box(
                             Modifier.size(width = 40.dp, height = 40.dp)
@@ -605,7 +634,7 @@ internal fun PlaybackFigureInfoArea(
                             }
                         }
                     }
-                    FigureIconButton(
+                    if (showFavorite) FigureIconButton(
                         icon = DetailIcon.Heart,
                         description =
                             stringResource(

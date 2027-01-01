@@ -10,6 +10,8 @@ import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -25,6 +27,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.TextStyle
 import com.smartisan.music.R
 import com.smartisan.music.data.online.NeteaseCrypto
 import kotlinx.coroutines.Dispatchers
@@ -59,12 +63,33 @@ internal object NeteaseCoverCache {
         if (syncLocked(url)) return null
         val bitmap =
             withContext(Dispatchers.IO) {
-                runCatching {
-                        val connection = URL(url).openConnection() as HttpURLConnection
+                // 渠道封面来自各平台 CDN：Referer 只给网易域名（外站 Referer
+                // 可能被防盗链拦）；http 图失败再试 https 同路径。
+                val candidates = buildList {
+                    add(url)
+                    if (url.startsWith("http://")) {
+                        add("https://" + url.removePrefix("http://"))
+                    }
+                }
+                var result: Bitmap? = null
+                for (candidate in candidates) {
+                    result = runCatching {
+                        val connection = URL(candidate).openConnection() as HttpURLConnection
                         connection.connectTimeout = 12_000
                         connection.readTimeout = 20_000
                         connection.setRequestProperty("User-Agent", NeteaseCrypto.UserAgent)
-                        connection.setRequestProperty("Referer", "https://music.163.com/")
+                        val host = runCatching { URL(candidate).host }.getOrDefault("")
+                        if (host.endsWith("163.com") || host.endsWith("126.net") ||
+                            host.endsWith("127.net")
+                        ) {
+                            connection.setRequestProperty(
+                                "Referer", "https://music.163.com/",
+                            )
+                        }
+                        if (connection.responseCode !in 200..299) {
+                            connection.disconnect()
+                            return@runCatching null
+                        }
                         connection.inputStream.use { stream ->
                             val bytes = stream.readBytesCapped(8 * 1024 * 1024) ?: return@runCatching null
                             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -85,6 +110,9 @@ internal object NeteaseCoverCache {
                         }
                     }
                     .getOrNull()
+                    if (result != null) break
+                }
+                result
             }
         if (bitmap == null) {
             synchronized(failedUrls) { failedUrls[url] = System.currentTimeMillis() }
@@ -95,6 +123,10 @@ internal object NeteaseCoverCache {
     }
 
     suspend fun loadImage(url: String?): ImageBitmap? = loadBitmap(url)?.asImageBitmap()
+
+    /** 滑回已缓存封面时同步取图，不闪占位。 */
+    fun peekImage(url: String?): ImageBitmap? =
+        url?.takeIf { it.isNotBlank() }?.let { memoryCache.get(it) }?.asImageBitmap()
 
     fun prefetch(urls: List<String?>) = Unit
 
@@ -122,16 +154,36 @@ internal fun NeteaseCover(
 ) {
     val cacheVersion by NeteaseCoverCache.version.collectAsState()
     val image by
-        produceState<ImageBitmap?>(initialValue = null, key1 = url, key2 = cacheVersion) {
-            value = NeteaseCoverCache.loadImage(url)
+        produceState<ImageBitmap?>(
+            initialValue = NeteaseCoverCache.peekImage(url),
+            key1 = url,
+            key2 = cacheVersion,
+        ) {
+            value = NeteaseCoverCache.loadImage(url) ?: value
         }
-    Box(modifier.clip(RoundedCornerShape(cornerRadius)).background(placeholderColor ?: LocalMusicColors.current.surfaceRaised)) {
-        image?.let { bitmap ->
+    BoxWithConstraints(
+        modifier.clip(RoundedCornerShape(cornerRadius))
+            .background(placeholderColor ?: LocalMusicColors.current.surfaceRaised),
+        contentAlignment = androidx.compose.ui.Alignment.Center,
+    ) {
+        val bitmap = image
+        if (bitmap != null) {
             Image(
                 bitmap = bitmap,
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
+            )
+        } else {
+            // 无图/加载失败占位：灰底+音符，不留空白块。
+            val noteSize = (minOf(maxWidth, maxHeight).value * 0.45f)
+                .coerceIn(12f, 64f)
+            BasicText(
+                text = "♪",
+                style = TextStyle(
+                    fontSize = noteSize.sp,
+                    color = LocalMusicColors.current.textTertiary,
+                ),
             )
         }
     }

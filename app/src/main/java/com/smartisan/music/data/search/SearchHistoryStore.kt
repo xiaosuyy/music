@@ -36,6 +36,20 @@ class SearchHistoryStore(
         }
     }
 
+    /** 上次选中的搜索渠道（null=默认），下次打开搜索页/重启后恢复。 */
+    val searchChannel: Flow<String?> = context.searchHistoryDataStore.data
+        .map { preferences -> preferences[SearchChannelKey]?.takeIf { it.isNotBlank() } }
+
+    suspend fun setSearchChannel(channel: String?) {
+        context.searchHistoryDataStore.edit { preferences ->
+            if (channel.isNullOrBlank()) {
+                preferences.remove(SearchChannelKey)
+            } else {
+                preferences[SearchChannelKey] = channel
+            }
+        }
+    }
+
     suspend fun clear() {
         context.searchHistoryDataStore.edit { preferences ->
             preferences.remove(SearchHistoryEntriesKey)
@@ -44,6 +58,7 @@ class SearchHistoryStore(
 
     private companion object {
         val SearchHistoryEntriesKey = stringPreferencesKey("entries")
+        val SearchChannelKey = stringPreferencesKey("search_channel")
     }
 }
 

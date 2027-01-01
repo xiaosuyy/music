@@ -1,15 +1,16 @@
 package com.smartisan.music.playback
 
 import androidx.media3.common.MediaItem
+import com.smartisan.music.data.lx.isChannelMediaItem
 import com.smartisan.music.data.online.isOnlineNeteaseMediaItem
 import com.smartisan.music.isExternalAudioLaunchItem
 
 internal fun MediaItem.canResolveDirectSessionPlaybackItem(): Boolean {
-    return isExternalAudioLaunchItem() || isOnlineNeteaseMediaItem(this)
+    return isExternalAudioLaunchItem() || isOnlineNeteaseMediaItem(this) || isChannelMediaItem(this)
 }
 
 internal fun MediaItem.toDirectSessionPlaybackItemOrNull(): MediaItem? {
-    return takeIf { it.isExternalAudioLaunchItem() || isOnlineNeteaseMediaItem(it) }
+    return takeIf { it.isExternalAudioLaunchItem() || isOnlineNeteaseMediaItem(it) || isChannelMediaItem(it) }
 }
 
 internal fun List<MediaItem>.resolveDirectSessionPlaybackItemsOrNull(): MutableList<MediaItem>? {

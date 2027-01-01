@@ -96,8 +96,22 @@ internal class LxRuntime private constructor() : Closeable {
         }
     }
 
-    fun supportsSource(source: String): Boolean =
-        qualitiesSnapshot.isEmpty() || source in qualitiesSnapshot
+    fun supportsSource(source: String): Boolean {
+        val declared = qualitiesSnapshot.keys + actionsSnapshot.keys
+        return declared.isEmpty() || source in declared
+    }
+
+    /**
+     * 脚本 inited 实际声明的渠道（声明了 musicUrl 动作的）。
+     * 未声明任何渠道时为空——搜索渠道列表只认真实声明，不猜。
+     */
+    fun declaredSources(): Set<String> {
+        val declared = qualitiesSnapshot.keys + actionsSnapshot.keys
+        return declared.filter { source ->
+            val actions = actionsSnapshot[source]
+            actions == null || "musicUrl" in actions
+        }.toSet()
+    }
 
     fun supportsAction(source: String, action: String): Boolean =
         actionsSnapshot.isEmpty() || action in actionsSnapshot[source].orEmpty()
@@ -558,18 +572,21 @@ internal class LxRuntime private constructor() : Closeable {
     // ---- sources / settle / drain ----
 
     private fun recordSourceQualities(value: Any?) {
+        // safeToMap 已把嵌套对象归一化成 Map/List，这里按归一化形状解析
+        // （旧写法按 QuickJSObject 取 sources 恒失败，声明从未记录下来）。
         val data = (value as? QuickJSObject)?.safeToMap() ?: return
-        val sources = (data["sources"] as? QuickJSObject)?.safeToMap() ?: return
-        sources.forEach { (name, rawInfo) ->
+        val sources = data["sources"] as? Map<*, *> ?: return
+        sources.forEach { (rawName, rawInfo) ->
+            val name = rawName?.toString() ?: return@forEach
             if (name !in LxSources) return@forEach
-            val info = (rawInfo as? QuickJSObject)?.safeToMap() ?: return@forEach
+            val info = rawInfo as? Map<*, *> ?: return@forEach
             if (info["type"]?.toString() != "music") return@forEach
             val qualities =
-                ((info["qualitys"] as? QuickJSObject)?.toArray()?.mapNotNull { it?.toString() }
+                ((info["qualitys"] as? List<*>)?.mapNotNull { it?.toString() }
                         ?: emptyList())
                     .filter { it in LxQualityOrder }
             val actions =
-                ((info["actions"] as? QuickJSObject)?.toArray()?.mapNotNull { it?.toString() }
+                ((info["actions"] as? List<*>)?.mapNotNull { it?.toString() }
                         ?: emptyList())
                     .filter { it in LxActions }
             if (qualities.isNotEmpty()) sourceQualities[name] = qualities
@@ -722,7 +739,13 @@ internal class LxRuntime private constructor() : Closeable {
             else -> value
         }
 
-    private fun jsBytes(bytes: ByteArray): List<Int> = bytes.map { it.toInt() and 0xff }
+    // QuickJS wrapper 不支持把 Java List 作为 JSCallFunction 返回值
+    // （Unsupported Java type java.util.ArrayList），字节数组必须
+    // 以 JS 数组对象返回，否则用 utils.buffer/crypto 的脚本整线失败。
+    private fun jsBytes(bytes: ByteArray): Any =
+        context.evaluate(
+            bytes.joinToString(",", "[", "]") { (it.toInt() and 0xff).toString() },
+        )
 
     private fun lxBase64(value: Any?): String =
         when (value) {

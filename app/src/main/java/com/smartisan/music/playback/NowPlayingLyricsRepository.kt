@@ -14,6 +14,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal object NowPlayingLyricsRepository {
@@ -76,6 +77,8 @@ internal object NowPlayingLyricsRepository {
         val lyrics = loadCoalesced(key) {
             if (isOnlineNeteaseMediaItem(mediaItem)) {
                 loadOnlineLyrics(appContext, mediaItem)
+            } else if (com.smartisan.music.data.lx.isChannelMediaItem(mediaItem)) {
+                loadChannelLyrics(appContext, mediaItem)
             } else {
                 loadEmbeddedLyrics(appContext, mediaItem)
             }
@@ -99,7 +102,17 @@ internal object NowPlayingLyricsRepository {
         loader: suspend () -> EmbeddedLyrics?,
     ): EmbeddedLyrics? {
         val newLoad = loadScope.async(start = CoroutineStart.LAZY) {
-            cache.get(key) ?: withTimeoutOrNull(LyricsLoadTimeoutMs) { loader() }
+            cache.get(key) ?: withTimeoutOrNull(
+                // 渠道歌四级串行兜底比单接口慢，20s 易截断后进缺失冷却。
+                if (key.mediaId?.startsWith(
+                        com.smartisan.music.data.lx.ChannelMediaIdPrefix,
+                    ) == true
+                ) {
+                    ChannelLyricsLoadTimeoutMs
+                } else {
+                    LyricsLoadTimeoutMs
+                },
+            ) { loader() }
         }
         val activeLoad = inFlightLoads.putIfAbsent(key, newLoad)
         val load = activeLoad ?: newLoad.also { pendingLoad ->
@@ -112,6 +125,23 @@ internal object NowPlayingLyricsRepository {
             newLoad.cancel()
         }
         return load.await()
+    }
+
+    /** 渠道歌曲：脚本 lyric 竞速优先，无声明则默认渠道同曲匹配兜底（见 ChannelLyrics）。 */
+    private suspend fun loadChannelLyrics(
+        context: Context,
+        mediaItem: MediaItem,
+    ): EmbeddedLyrics? {
+        val song = com.smartisan.music.data.lx.channelSongFromItem(mediaItem)
+            ?: com.smartisan.music.data.lx.ChannelSongStore.find(context, mediaItem.mediaId)
+            ?: return null
+        val lx = withContext(Dispatchers.IO) {
+            com.smartisan.music.data.online.ChannelLyrics.fetch(context, song)
+        } ?: return null
+        return mergeLyricsTranslation(
+            parseEmbeddedLyricsText(lx.first, hintedByKey = true),
+            lx.second,
+        )
     }
 
     /** 云歌曲：从网络取 LRC 文本，复用本地那套解析器转成同一模型。 */
@@ -171,3 +201,4 @@ private const val MaxCachedLyricsLines = 8_000
 private const val MissingLyricsCacheSize = 128
 private const val MissingLyricsCooldownMs = 5 * 60 * 1000L
 private const val LyricsLoadTimeoutMs = 20_000L
+private const val ChannelLyricsLoadTimeoutMs = 45_000L

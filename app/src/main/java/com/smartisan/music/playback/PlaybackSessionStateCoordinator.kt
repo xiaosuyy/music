@@ -1,6 +1,10 @@
 package com.smartisan.music.playback
 
+import android.content.Context
 import androidx.media3.common.MediaItem
+import com.smartisan.music.data.lx.ChannelMediaIdPrefix
+import com.smartisan.music.data.lx.ChannelSongStore
+import com.smartisan.music.data.lx.isChannelMediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.smartisan.music.data.online.NeteaseSong
@@ -19,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal class PlaybackSessionStateCoordinator(
+    private val context: Context,
     private val player: ExoPlayer,
     private val stateStore: PlaybackSessionStateStore,
     private val scope: CoroutineScope,
@@ -154,7 +159,15 @@ internal class PlaybackSessionStateCoordinator(
                 sourceName = item.sourceName.takeIf { it.isNotBlank() },
             )
         }
-        return restoreQueueItemOccurrences(snapshot.queueItems, localItems + onlineItems)
+        // 渠道歌曲按 mediaId 从持久化存储重建（musicInfo 在存储里）。
+        val channelItems = withContext(Dispatchers.IO) {
+            snapshot.queueItems
+                .filter { it.mediaId.startsWith(ChannelMediaIdPrefix) }
+                .mapNotNull { ChannelSongStore.find(context, it.mediaId)?.toMediaItem() }
+        }
+        return restoreQueueItemOccurrences(
+            snapshot.queueItems, localItems + onlineItems + channelItems,
+        )
     }
 
     private fun PlaybackSessionSnapshot.restoredIndexIn(items: List<MediaItem>): Int {
@@ -232,6 +245,18 @@ private fun Player.toPlaybackSessionSnapshot(): PlaybackSessionSnapshot {
 }
 
 private fun MediaItem.toPlaybackQueueSnapshotItem(mediaId: String): PlaybackQueueSnapshotItem {
+    if (isChannelMediaItem(this)) {
+        val metadata = mediaMetadata
+        return PlaybackQueueSnapshotItem(
+            mediaId = mediaId,
+            stableKey = stableKey.orEmpty(),
+            title = metadata.title?.toString().orEmpty(),
+            artist = metadata.artist?.toString().orEmpty(),
+            album = metadata.albumTitle?.toString().orEmpty(),
+            coverUrl = metadata.artworkUri?.toString().orEmpty(),
+            durationMs = metadata.durationMs?.takeIf { it > 0L } ?: 0L,
+        )
+    }
     if (!isOnlineNeteaseMediaItem(this)) {
         return PlaybackQueueSnapshotItem(
             mediaId = mediaId,

@@ -897,6 +897,16 @@ private fun MediaItem.toPlaybackQueueTrack(
 
 /** 队列「来自」：在线用播放时写入的来源名；本地用专辑名，缺失显示本地音乐。 */
 internal fun queueSourceName(context: Context, item: MediaItem): String? {
+    // 渠道歌队列来源显示搜索渠道，不拿专辑名冒充来源。
+    if (com.smartisan.music.data.lx.isChannelMediaItem(item)) {
+        return com.smartisan.music.data.lx.channelSongFromItem(item)?.source
+            ?.uppercase()
+            ?: item.mediaMetadata.extras?.getString(
+                com.smartisan.music.data.lx.ChannelSourceKey,
+            )?.uppercase()
+            ?: com.smartisan.music.data.lx.ChannelSongStore
+                .find(context, item.mediaId)?.source?.uppercase()
+    }
     onlineSourceName(item)?.let { return it }
     if (isOnlineNeteaseMediaItem(item)) return null
     val album = item.mediaMetadata.albumTitle?.toString()?.takeIf { it.isNotBlank() }

@@ -55,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,6 +65,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.zIndex
@@ -73,9 +75,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -394,8 +399,10 @@ internal fun NeteaseOnlinePage(
                                 .pointerInput(Unit) {
                                     awaitPointerEventScope {
                                         while (true) {
-                                            awaitPointerEvent().changes
-                                                .forEach { it.consume() }
+                                            // Initial pass 先于子组件消费，
+                                            // 常驻我的页在搜索/二级页下不吃点击。
+                                            awaitPointerEvent(PointerEventPass.Initial)
+                                                .changes.forEach { it.consume() }
                                         }
                                     }
                                 },
@@ -486,7 +493,7 @@ internal fun NeteaseOnlinePage(
                         Modifier.fillMaxSize().zIndex(if (active) 1f else 0f)
                             .graphicsLayer { alpha = layerAlpha }
                             .then(if (active) Modifier else Modifier.clearAndSetSemantics { }.pointerInput(Unit) {
-                                awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
+                                awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
                             }),
                     ) {
                         when (visitedTab) {
@@ -2801,27 +2808,8 @@ private fun OnlineMineContent(
             backgroundUrl = profile?.backgroundUrl ?: detail.backgroundUrl,
         )
     } ?: profile
-    // 点我的页背景图本地换图：存本地即时生效，不依赖服务端同步；
-    // 清除本地背景在资料页（恢复服务端背景）。
-    val pickMineBackground = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent(),
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val prepared = prepareUploadJpeg(context, uri)
-                if (prepared == null) {
-                    showOnlineToast(context, "图片读取失败")
-                } else if (
-                    com.smartisan.music.data.settings.MineBackgroundStore
-                        .save(context, prepared.first)
-                ) {
-                    showOnlineToast(context, "背景图已更换")
-                } else {
-                    showOnlineToast(context, "背景保存失败")
-                }
-            }
-        }
-    }
+    // 背景图更换只在「我的资料」界面（ProfilePage 个人主页背景行）；
+    // 我的页头部不再可点选图，避免搜索/二级页盖在常驻我的页上时点击穿透弹相册。
 
     LaunchedEffect(loggedIn, reloadKey) {
         if (!loggedIn) {
@@ -2976,7 +2964,7 @@ private fun OnlineMineContent(
                             indication = null,
                             onClick = smartisanClick {
                                 if (!loggedIn) onLogin()
-                                else pickMineBackground.launch("image/*")
+                                else onOpen(OnlineTarget.Profile)
                             },
                         )
                         .padding(
@@ -3857,6 +3845,23 @@ internal fun OnlineSearchContent(
     }
     var guessSeed by remember { mutableStateOf(0) }
     var subPage by remember { mutableStateOf<String?>(null) }
+    // 搜索渠道：null=默认渠道；非空为已启用脚本声明的渠道码（kw/kg/tx/mg）。
+    var channel by remember { mutableStateOf<String?>(null) }
+    var channels by remember { mutableStateOf<List<String>>(emptyList()) }
+    var channelMenuVisible by remember { mutableStateOf(false) }
+    var channelSongs by remember {
+        mutableStateOf<List<com.smartisan.music.data.lx.ChannelSong>?>(null)
+    }
+    // 下次上拉应请求的原始页码（整页短歌被过滤续拉后由结果给出）。
+    var channelNextPage by remember { mutableStateOf(2) }
+    var channelHasMore by remember { mutableStateOf(false) }
+    var channelLoadingMore by remember { mutableStateOf(false) }
+    // 搜索代次：连搜/切渠道时旧请求回来不覆盖新结果。
+    var searchSeq by remember { mutableStateOf(0) }
+    var channelActionSong by remember {
+        mutableStateOf<com.smartisan.music.data.lx.ChannelSong?>(null)
+    }
+    val searchBrowser = LocalPlaybackBrowser.current
     val resultListState = rememberLazyListState()
     val suggestListState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -3865,9 +3870,44 @@ internal fun OnlineSearchContent(
         com.smartisan.music.data.search.SearchHistoryStore(context.applicationContext)
     }
     val history by historyStore.history.collectAsState(initial = emptyList())
+    // 上次搜索渠道持久化：null=默认；哨兵表示尚未读到保存值。
+    val savedChannel by historyStore.searchChannel.collectAsState(initial = "__loading__")
+    var channelRestored by remember { mutableStateOf(false) }
     val playHistoryStore = remember { PlayHistoryStore(context.applicationContext) }
     val playHistory by playHistoryStore.entries.collectAsState(initial = emptyList())
 
+    LaunchedEffect(Unit) {
+        channels = withContext(Dispatchers.IO) {
+            runCatching {
+                com.smartisan.music.playback.OnlinePlaybackResolver
+                    .availableSearchChannels(context)
+            }.getOrDefault(emptyList())
+        }
+        // 已选渠道若不再可用（脚本被禁用）回落默认，不留假渠道。
+        if (channel != null && channel !in channels) {
+            channel = null
+            channelSongs = null
+            historyStore.setSearchChannel(null)
+        }
+    }
+    LaunchedEffect(savedChannel, channels) {
+        if (channelRestored || savedChannel == "__loading__") return@LaunchedEffect
+        if (savedChannel != null && channels.isEmpty()) {
+            // 渠道列表还没加载完，等它回来再判定是否可用。
+            return@LaunchedEffect
+        }
+        channelRestored = true
+        val saved = savedChannel
+        if (saved != null) {
+            if (saved in channels) {
+                channel = saved
+            } else {
+                // 上次渠道因脚本禁用/卸载不可用：回退默认并更新保存值。
+                channel = null
+                historyStore.setSearchChannel(null)
+            }
+        }
+    }
     LaunchedEffect(hotReload) {
         hotFailed = false
         hotSongsFailed = false
@@ -3912,9 +3952,9 @@ internal fun OnlineSearchContent(
                 .onFailure { hotSongsFailed = true }
         }
     }
-    LaunchedEffect(keyword) {
+    LaunchedEffect(keyword, channel) {
         val trimmed = keyword.trim()
-        if (trimmed.isEmpty() || result != null) {
+        if (channel != null || trimmed.isEmpty() || result != null) {
             suggestions = null
             return@LaunchedEffect
         }
@@ -3929,19 +3969,116 @@ internal fun OnlineSearchContent(
         if (trimmed.isEmpty()) return
         keyword = trimmed
         suggestions = null
+        val selectedChannel = channel
+        val seq = ++searchSeq
         scope.launch {
             historyStore.record(trimmed)
             loading = true
             failed = false
-            NeteaseRepository
-                .search(trimmed, type, 30, 0)
-                .onSuccess { result = it }
-                .onFailure {
-                    failed = true
-                    result = null
+            if (selectedChannel != null) {
+                channelNextPage = 2
+                channelHasMore = false
+                val found = withContext(Dispatchers.IO) {
+                    runCatching {
+                        com.smartisan.music.data.lx.CrossPlatformSearch
+                            .searchChannelPage(selectedChannel, trimmed, 30, page = 1)
+                    }
                 }
-            loading = false
+                if (seq != searchSeq) return@launch
+                found
+                    .onSuccess { page ->
+                        channelSongs = page.songs
+                        channelNextPage = page.nextPage
+                        channelHasMore = page.hasMore
+                        com.smartisan.music.data.lx.ChannelSongStore
+                            .remember(context, page.songs)
+                    }
+                    .onFailure {
+                        failed = true
+                        channelSongs = null
+                    }
+            } else {
+                val found = NeteaseRepository
+                    .search(trimmed, type, 30, 0, filterShortSongs = true)
+                if (seq != searchSeq) return@launch
+                found
+                    .onSuccess { result = it }
+                    .onFailure {
+                        failed = true
+                        result = null
+                    }
+            }
+            if (seq == searchSeq) loading = false
         }
+    }
+
+    fun loadMoreChannel() {
+        val selectedChannel = channel ?: return
+        val current = channelSongs ?: return
+        if (channelLoadingMore || !channelHasMore || loading) return
+        val query = keyword.trim()
+        if (query.isEmpty()) return
+        channelLoadingMore = true
+        scope.launch {
+            // 整页短歌过滤/整页重复时继续往后拉，直到有新歌或没有更多，
+            // 避免上拉停在原地假死；上限防死循环。
+            var pageToFetch = channelNextPage
+            var merged = current
+            var hasMore = true
+            var attempts = 0
+            var failure: Throwable? = null
+            while (hasMore && merged.size == current.size && attempts < 20) {
+                attempts += 1
+                val found = withContext(Dispatchers.IO) {
+                    runCatching {
+                        com.smartisan.music.data.lx.CrossPlatformSearch
+                            .searchChannelPage(
+                                selectedChannel, query, 30, page = pageToFetch,
+                            )
+                    }
+                }
+                val page = found.getOrElse {
+                    failure = it
+                    null
+                } ?: break
+                merged = (merged + page.songs).distinctBy { it.mediaId }
+                pageToFetch = page.nextPage
+                hasMore = page.hasMore
+                com.smartisan.music.data.lx.ChannelSongStore
+                    .remember(context, page.songs)
+            }
+            // 切换渠道/新关键词后旧分页结果作废。
+            if (channel == selectedChannel && keyword.trim() == query) {
+                if (failure != null && merged.size == current.size) {
+                    channelHasMore = false
+                } else {
+                    channelSongs = merged
+                    channelNextPage = pageToFetch
+                    channelHasMore = hasMore
+                }
+            }
+            channelLoadingMore = false
+        }
+    }
+
+    // 上拉到底自动加载下一页。
+    LaunchedEffect(resultListState, channel, channelSongs?.size) {
+        snapshotFlow {
+            resultListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        }.collect { lastVisible ->
+            val total = channelSongs?.size ?: 0
+            if (channel != null && total > 0 && lastVisible >= total - 5) {
+                loadMoreChannel()
+            }
+        }
+    }
+
+    fun playChannelSongs(
+        songs: List<com.smartisan.music.data.lx.ChannelSong>,
+        index: Int,
+    ) {
+        com.smartisan.music.data.lx.ChannelSongStore.remember(context, songs)
+        searchBrowser.replaceQueueAndPlay(songs.map { it.toMediaItem() }, index)
     }
 
     val placeholderWord = hotWords.firstOrNull()?.word.orEmpty()
@@ -3967,20 +4104,27 @@ internal fun OnlineSearchContent(
     }
 
     // 系统返回与标题 chevron 同落点：先退子页、再清结果、最后关搜索。
-    androidx.activity.compose.BackHandler(enabled = subPage != null || result != null) {
+    androidx.activity.compose.BackHandler(
+        enabled = subPage != null || result != null || channelSongs != null,
+    ) {
         when {
             subPage != null -> subPage = null
+            channelSongs != null -> {
+                channelSongs = null
+                keyword = ""
+            }
             result != null -> {
                 result = null
                 keyword = ""
             }
         }
     }
+    Box(Modifier.fillMaxSize()) {
     Column(
         Modifier.fillMaxSize().background(LocalMusicColors.current.pageBackground)
             .statusBarsPadding(),
     ) {
-        // 顶部：返回 + 圆角搜索框（放大镜/占位热词/搜索），无问小宝。
+        // 顶部：返回 + 圆角搜索框（渠道图标点按切换搜索渠道/占位热词/搜索），无问小宝。
         Row(
             Modifier
                 .fillMaxWidth()
@@ -3990,6 +4134,10 @@ internal fun OnlineSearchContent(
             SearchBackChevron(onClick = {
                 when {
                     subPage != null -> subPage = null
+                    channelSongs != null -> {
+                        channelSongs = null
+                        keyword = ""
+                    }
                     result != null -> {
                         result = null
                         keyword = ""
@@ -4003,16 +4151,43 @@ internal fun OnlineSearchContent(
                     .height(40.dp)
                     .clip(RoundedCornerShape(20.dp))
                     .background(LocalMusicColors.current.surfaceRaised)
-                    .padding(start = 14.dp, end = 4.dp),
+                    .padding(start = 8.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SearchMagnifier()
-                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier
+                        .size(36.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.Button,
+                            onClick = smartisanClick {
+                                if (channels.isEmpty()) {
+                                    showOnlineToast(context, "暂无其他搜索渠道")
+                                } else {
+                                    channelMenuVisible = true
+                                }
+                            },
+                        )
+                        .semantics {
+                            contentDescription = "切换搜索渠道"
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    // 当前渠道图标（默认即图一），点按切换渠道，不再用放大镜/代码文字。
+                    ChannelIcon(channel = channel, size = 26.dp)
+                }
+                Spacer(Modifier.width(6.dp))
                 BasicTextField(
                     value = keyword,
                     onValueChange = {
                         keyword = it
-                        if (it.isBlank()) result = null
+                        if (it.isBlank()) {
+                            result = null
+                            channelSongs = null
+                            failed = false
+                            suggestions = null
+                        }
                     },
                     modifier = Modifier.weight(1f),
                     singleLine = true,
@@ -4050,7 +4225,9 @@ internal fun OnlineSearchContent(
                                 onClick = {
                                     keyword = ""
                                     result = null
+                                    channelSongs = null
                                     suggestions = null
+                                    failed = false
                                 },
                             )
                             .padding(horizontal = 6.dp, vertical = 6.dp),
@@ -4129,6 +4306,82 @@ internal fun OnlineSearchContent(
                             }
                         }
                     }
+                }
+            }
+            channel != null && (channelSongs != null || loading || failed) -> {
+                // 渠道搜索结果：与默认搜索同一歌曲行样式，只能播放/下载
+                // （更多弹层只有下一首/下载，无喜欢/收藏到歌单）。
+                val songs = channelSongs.orEmpty()
+                val currentChannelIndex = songs.indexOfFirst {
+                    playbackState.mediaId == it.mediaId
+                }
+                Box(Modifier.fillMaxSize()) {
+                    LazyColumn(state = resultListState, modifier = Modifier.fillMaxSize()) {
+                        when {
+                            loading -> item { OnlineStatusMessage(text = "正在搜索…") }
+                            failed -> item {
+                                OnlineStatusMessage(
+                                    text = "搜索失败，请稍后重试",
+                                    actionLabel = "重试",
+                                    onAction = { submit(keyword) },
+                                )
+                            }
+                            songs.isEmpty() -> item {
+                                OnlineStatusMessage(
+                                    text = "没有找到相关内容",
+                                    actionLabel = "重试",
+                                    onAction = { submit(keyword) },
+                                )
+                            }
+                            else -> itemsIndexed(
+                                songs,
+                                key = { index, song -> song.mediaId + "-" + index },
+                            ) { index, song ->
+                                OnlineTrackRow(
+                                    index = index,
+                                    song = NeteaseSong(
+                                        id = 0L,
+                                        name = song.name,
+                                        artistText = song.singer,
+                                        albumName = song.albumName,
+                                        coverUrl = song.coverUrl,
+                                        durationMs = song.durationMs,
+                                    ),
+                                    playing = playbackState.mediaId == song.mediaId &&
+                                        playbackState.playing,
+                                    liked = false,
+                                    onClick = { playChannelSongs(songs, index) },
+                                    onMoreClick = { channelActionSong = song },
+                                )
+                            }
+                        }
+                        if (songs.isNotEmpty()) {
+                            item {
+                                OnlineStatusMessage(
+                                    text = when {
+                                        channelLoadingMore -> "正在加载更多…"
+                                        channelHasMore -> "上拉加载更多"
+                                        else -> "没有更多了"
+                                    },
+                                )
+                            }
+                        }
+                        item { Spacer(Modifier.height(84.dp)) }
+                    }
+                    LocateCurrentFab(
+                        listState = resultListState,
+                        targetListIndex = currentChannelIndex.takeIf { it >= 0 },
+                        onLocate = {
+                            if (currentChannelIndex >= 0) {
+                                scope.locateToListIndex(
+                                    resultListState, currentChannelIndex,
+                                ) {}
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 16.dp, bottom = 70.dp),
+                    )
                 }
             }
             result != null || loading || failed -> {
@@ -4567,6 +4820,89 @@ internal fun OnlineSearchContent(
             }
         }
     }
+    if (channelMenuVisible) {
+        // 渠道选择：遮罩锁定背景，卡片内独立点选；只列脚本真实声明的渠道。
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.35f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { channelMenuVisible = false },
+                )
+                .zIndex(2f),
+        )
+        Column(
+            Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(start = 52.dp, top = 54.dp)
+                .width(176.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(LocalMusicColors.current.surfaceCard)
+                .padding(vertical = 6.dp, horizontal = 6.dp)
+                .zIndex(3f),
+        ) {
+            val options = listOf<String?>(null) + channels
+            options.forEach { option ->
+                val selected = channel == option
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (selected) {
+                                LocalMusicColors.current.surfaceRaised
+                            } else {
+                                Color.Transparent
+                            },
+                        )
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.Button,
+                            onClick = smartisanClick {
+                                channelMenuVisible = false
+                                if (channel != option) {
+                                    channel = option
+                                    scope.launch { historyStore.setSearchChannel(option) }
+                                    result = null
+                                    channelSongs = null
+                                    suggestions = null
+                                    failed = false
+                                    if (keyword.isNotBlank()) submit(keyword)
+                                }
+                            },
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ChannelIcon(channel = option, size = 30.dp)
+                    Spacer(Modifier.width(10.dp))
+                    OnlineText(
+                        text = option?.uppercase() ?: "默认",
+                        size = 15,
+                        weight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        color = if (selected) {
+                            LocalMusicColors.current.playingRed
+                        } else {
+                            LocalMusicColors.current.textEmphasis
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+    channelActionSong?.let { song ->
+        ChannelSongActionSheet(
+            song = song,
+            onDismiss = { channelActionSong = null },
+            onToast = { showOnlineToast(context, it) },
+        )
+    }
+    }
 }
 
 private enum class SearchShortcutGlyph { Artist, Genre, Chart }
@@ -4658,14 +4994,22 @@ private fun SearchBackChevron(onClick: () -> Unit) {
     }
 }
 
+/** 搜索渠道图标：默认图一，kw/kg/tx/mg 各对应图二至图五，白边已裁成透明。 */
 @Composable
-private fun SearchMagnifier() {
-    val color = LocalMusicColors.current.textTertiary
-    Canvas(Modifier.size(18.dp)) {
-        val grid = iconGrid()
-        gridCircle(grid, 10.5f, 10.5f, 6.2f, color, widthUnits = 1.65f)
-        gridLine(grid, 15.2f, 15.2f, 20f, 20f, color, widthUnits = 1.65f)
+private fun ChannelIcon(channel: String?, size: Dp) {
+    val res = when (channel) {
+        "kw" -> R.drawable.channel_kw
+        "kg" -> R.drawable.channel_kg
+        "tx" -> R.drawable.channel_tx
+        "mg" -> R.drawable.channel_mg
+        else -> R.drawable.channel_default
     }
+    Image(
+        painter = painterResource(res),
+        contentDescription = null,
+        contentScale = ContentScale.Fit,
+        modifier = Modifier.size(size),
+    )
 }
 
 @Composable
