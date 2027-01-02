@@ -85,6 +85,7 @@ internal fun MusicTabContent(
     onPlaylistAddModeActiveChanged: (Boolean) -> Unit,
     onSearchClick: () -> Unit,
     onShortcutAction: (MineShortcutAction) -> Unit = {},
+    onOpenWebDavSettings: () -> Unit = {},
     onOnlineSecondaryChanged: (Boolean) -> Unit = {},
     requestedLocalTab: MusicDestination? = null,
     requestedLocalTabNonce: Int = 0,
@@ -175,6 +176,7 @@ internal fun MusicTabContent(
                 requestedTab = requestedHomeTab,
                 onRequestedTabConsumed = onRequestedHomeTabConsumed,
                 onShortcutAction = onShortcutAction,
+                onOpenWebDavSettings = onOpenWebDavSettings,
                 onSecondaryChanged = onOnlineSecondaryChanged,
                 active = destination == MusicDestination.Online,
             )
@@ -186,6 +188,7 @@ internal fun MusicTabContent(
                 onMenuClick = onMenuClick,
                 mineOnly = true,
                 onShortcutAction = onShortcutAction,
+                onOpenWebDavSettings = onOpenWebDavSettings,
                 onSecondaryChanged = onOnlineSecondaryChanged,
                 active = destination == MusicDestination.More,
             )

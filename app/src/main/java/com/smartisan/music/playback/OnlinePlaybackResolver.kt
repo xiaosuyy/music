@@ -1131,6 +1131,25 @@ internal fun resolvingOnlineDataSourceFactory(
 ): ResolvingDataSource.Factory {
     val appContext = context.applicationContext
     return ResolvingDataSource.Factory(upstream) { dataSpec ->
+        com.smartisan.music.data.webdav.webDavUriSegments(dataSpec.uri)?.let { segments ->
+            val config = com.smartisan.music.data.webdav.WebDavStore.load(appContext)
+                ?: throw IOException("网盘未登录，请在设置-网盘音乐登录里填写")
+            return@Factory dataSpec
+                .buildUpon()
+                .setUri(
+                    Uri.parse(
+                        com.smartisan.music.data.webdav.WebDavClient
+                            .urlFor(config, segments, directory = false),
+                    ),
+                )
+                .setHttpRequestHeaders(
+                    mapOf(
+                        "Authorization" to com.smartisan.music.data.webdav.WebDavClient
+                            .authorizationHeader(config),
+                    ),
+                )
+                .build()
+        }
         channelUriSong(dataSpec.uri)?.let { (source, songMid) ->
             val mediaId = channelMediaId(source, songMid)
             val song = OnlineQueueSnapshot.channelSong(mediaId)

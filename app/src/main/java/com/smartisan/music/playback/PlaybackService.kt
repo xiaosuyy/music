@@ -273,7 +273,8 @@ class PlaybackService : MediaLibraryService() {
             val playbackPlayer = player ?: return
             val failedItem = playbackPlayer.currentMediaItem ?: return
             if (!isOnlineNeteaseMediaItem(failedItem) &&
-                !com.smartisan.music.data.lx.isChannelMediaItem(failedItem)
+                !com.smartisan.music.data.lx.isChannelMediaItem(failedItem) &&
+                !com.smartisan.music.data.webdav.isWebDavMediaItem(failedItem)
             ) {
                 return
             }

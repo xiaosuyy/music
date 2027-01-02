@@ -541,8 +541,11 @@ fun PlaybackScreen(
     val currentOnlineSongId =
         currentMediaItem?.takeIf(::isOnlineNeteaseMediaItem)?.let(::onlineNeteaseSongId)
     // 渠道搜索歌曲：只能听和下载，爱心/收藏/百科/歌手专辑跳转全部关闭。
+    val currentIsWebDav =
+        currentMediaItem?.let { com.smartisan.music.data.webdav.isWebDavMediaItem(it) } == true
     val currentIsChannel =
-        currentMediaItem?.let { com.smartisan.music.data.lx.isChannelMediaItem(it) } == true
+        currentMediaItem?.let { com.smartisan.music.data.lx.isChannelMediaItem(it) } == true ||
+            currentIsWebDav
     val channelOrigins by com.smartisan.music.playback.OnlinePlaybackResolver
         .channelOrigins.collectAsState()
     // 来源/音质标签只读实际解析结果：在线读解析链写入的 origins（原生实际
@@ -552,6 +555,8 @@ fun PlaybackScreen(
         if (currentOnlineSongId != null) {
             playbackOrigins[currentOnlineSongId]
                 ?: stringResource(R.string.playback_source_cloud)
+        } else if (currentIsWebDav) {
+            "自定义网盘"
         } else if (currentIsChannel) {
             channelOrigins[currentMediaId].orEmpty()
         } else {
@@ -835,6 +840,7 @@ fun PlaybackScreen(
         mutableStateOf("当前播放源未提供可切换音质")
     }
     val qualitySourceLabel = when {
+        currentIsWebDav -> "自定义网盘"
         currentIsChannel -> currentMediaItem?.let {
             com.smartisan.music.data.lx.channelSongFromItem(it)?.source
         }?.uppercase() ?: "渠道"
@@ -1250,6 +1256,7 @@ fun PlaybackScreen(
                 // 顶部居中显示搜索渠道文字（无图标）：渠道歌显示渠道代码，
                 // 默认渠道在线歌显示「默认」，本地歌保留原来源名。
                 sourceName = when {
+                    currentIsWebDav -> "自定义"
                     currentIsChannel -> currentMediaItem?.let {
                         com.smartisan.music.data.lx.channelSongFromItem(it)?.source
                             ?: it.mediaMetadata.extras?.getString(
@@ -1619,6 +1626,8 @@ fun PlaybackScreen(
                     "来源" to
                         (currentMediaItem?.let(::onlineSourceName) ?: "网易云音乐"),
                 )
+            } else if (currentIsWebDav) {
+                add("来源" to "自定义网盘")
             } else if (currentIsChannel) {
                 add(
                     "来源" to (

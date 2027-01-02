@@ -1014,6 +1014,9 @@ private fun MusicAppShellContent(
                             },
                             onSearchClick = ::openCurrentSearch,
                             onShortcutAction = ::onMineShortcutAction,
+                            onOpenWebDavSettings = {
+                                openSettings(SettingsSecondaryPage.WebDav)
+                            },
                             onOnlineSecondaryChanged = { onlineSecondary = it },
                             requestedLocalTab = requestedLocalTab,
                             requestedLocalTabNonce = requestedLocalTabNonce,

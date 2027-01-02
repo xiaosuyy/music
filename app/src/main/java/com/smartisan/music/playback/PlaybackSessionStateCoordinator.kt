@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.media3.common.MediaItem
 import com.smartisan.music.data.lx.ChannelMediaIdPrefix
 import com.smartisan.music.data.lx.ChannelSongStore
+import com.smartisan.music.data.webdav.toWebDavMediaItem
 import com.smartisan.music.data.lx.isChannelMediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -165,8 +166,22 @@ internal class PlaybackSessionStateCoordinator(
                 .filter { it.mediaId.startsWith(ChannelMediaIdPrefix) }
                 .mapNotNull { ChannelSongStore.find(context, it.mediaId)?.toMediaItem() }
         }
+        // 自定义网盘歌曲按存档路径重建（配置读当前登录，密码不进存档）。
+        val webDavItems = snapshot.queueItems.mapNotNull { item ->
+            val path = item.webDavPath.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val segments = path.split('/').filter { it.isNotEmpty() }
+            if (segments.isEmpty()) return@mapNotNull null
+            com.smartisan.music.data.webdav.WebDavEntry(
+                name = segments.last(),
+                segments = segments,
+                isDirectory = false,
+                sizeBytes = -1L,
+                contentType = "",
+            ).toWebDavMediaItem()
+        }
         return restoreQueueItemOccurrences(
-            snapshot.queueItems, localItems + onlineItems + channelItems,
+            snapshot.queueItems, localItems + onlineItems + channelItems + webDavItems,
         )
     }
 
@@ -245,6 +260,22 @@ private fun Player.toPlaybackSessionSnapshot(): PlaybackSessionSnapshot {
 }
 
 private fun MediaItem.toPlaybackQueueSnapshotItem(mediaId: String): PlaybackQueueSnapshotItem {
+    if (com.smartisan.music.data.webdav.isWebDavMediaItem(this)) {
+        val metadata = mediaMetadata
+        return PlaybackQueueSnapshotItem(
+            mediaId = mediaId,
+            stableKey = stableKey.orEmpty(),
+            title = metadata.title?.toString().orEmpty(),
+            artist = metadata.artist?.toString().orEmpty(),
+            album = metadata.albumTitle?.toString().orEmpty(),
+            durationMs = metadata.durationMs?.takeIf { it > 0L } ?: 0L,
+            webDavPath = requestMetadata.extras
+                ?.getString(com.smartisan.music.data.webdav.WebDavPathKey)
+                ?: metadata.extras
+                    ?.getString(com.smartisan.music.data.webdav.WebDavPathKey)
+                    .orEmpty(),
+        )
+    }
     if (isChannelMediaItem(this)) {
         val metadata = mediaMetadata
         return PlaybackQueueSnapshotItem(

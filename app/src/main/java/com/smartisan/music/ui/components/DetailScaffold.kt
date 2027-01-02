@@ -73,6 +73,7 @@ internal enum class DetailIcon {
     MultiSelect,
     Cloud,
     Download,
+    Upload,
     Collect,
     Trash,
 }
@@ -263,6 +264,16 @@ internal fun DetailIconGlyph(
             DetailIcon.Download -> {
                 line(12f, 4.5f, 12f, 15f, width = 2f)
                 polyline(7.5f to 11f, 12f to 15.5f, 16.5f to 11f, width = 2f)
+                val tray = grid.path {
+                    moveTo(5f, 15.5f)
+                    cubicTo(5f, 18.5f, 8f, 20f, 12f, 20f)
+                    cubicTo(16f, 20f, 19f, 18.5f, 19f, 15.5f)
+                }
+                gridPath(grid, tray, color)
+            }
+            DetailIcon.Upload -> {
+                line(12f, 15f, 12f, 4.5f, width = 2f)
+                polyline(7.5f to 8.5f, 12f to 4f, 16.5f to 8.5f, width = 2f)
                 val tray = grid.path {
                     moveTo(5f, 15.5f)
                     cubicTo(5f, 18.5f, 8f, 20f, 12f, 20f)

@@ -62,6 +62,7 @@ internal fun SettingsTitleStack(
                             SettingsSecondaryPage.StatusBarLyrics -> R.string.status_bar_lyrics
                             SettingsSecondaryPage.DesktopLyrics -> R.string.desktop_lyrics
                             SettingsSecondaryPage.Storage -> R.string.storage_space
+                            SettingsSecondaryPage.WebDav -> R.string.webdav_music_login
                             SettingsSecondaryPage.About -> R.string.about_music
                         }
                     ),

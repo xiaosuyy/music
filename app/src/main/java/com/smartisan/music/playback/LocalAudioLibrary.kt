@@ -979,7 +979,9 @@ internal class LocalAudioLibrary(
     private fun audioSelection(): String {
         return buildString {
             append("${MediaStore.Audio.Media.IS_MUSIC} != 0")
-            append(" AND ${MediaStore.Audio.Media.DURATION} > 0")
+            // 不过滤 DURATION：FLAC 下载落盘后系统扫描常把时长写成 0，
+            // 按时长过滤会把整批无损下载藏出本地库（压力测试实测 164 首）。
+            append(" AND ${MediaStore.Audio.Media.SIZE} > 0")
         }
     }
 

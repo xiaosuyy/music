@@ -83,6 +83,7 @@ internal fun OnlineCloudPage(
     onBack: () -> Unit,
     onPlay: (List<NeteaseSong>, Int) -> Unit,
     onTrackMore: (NeteaseSong) -> Unit,
+    onOpenWebDavSettings: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -95,9 +96,11 @@ internal fun OnlineCloudPage(
     var error by remember { mutableStateOf<String?>(null) }
     var reloadKey by remember { mutableStateOf(0) }
     var searchOpen by remember { mutableStateOf(false) }
-    var keyword by remember { mutableStateOf("") }
+    var keyword by remember { mutableStateOf("") } // wyy 页搜索词
+    var customKeyword by remember { mutableStateOf("") } // 自定义页搜索词，互不影响
     var sort by remember { mutableStateOf(CloudSort.Default) }
     var sortSheetOpen by remember { mutableStateOf(false) }
+    var cloudTab by remember { mutableStateOf(0) } // 0=wyy 1=自定义
     var multiMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var pickerVisible by remember { mutableStateOf(false) }
@@ -221,31 +224,65 @@ internal fun OnlineCloudPage(
                     LocalMusicColors.current.textPrimary,
                     onClick = {
                         searchOpen = !searchOpen
-                        if (!searchOpen) keyword = ""
+                        if (!searchOpen) {
+                            if (cloudTab == 0) keyword = "" else customKeyword = ""
+                        }
                     },
                 )
             }
-            // 音频 tab：接口只有音频数据，不做假「文件」tab。只有一个 tab，
-            // 与容量行、播放全部行同一条 16dp 左边线，下划线与文字同宽左对齐。
-            Column(
+            // 页签：wyy（原网盘）/ 自定义（用户自挂 WebDAV）。
+            Row(
                 Modifier
                     .fillMaxWidth()
                     .padding(start = 16.dp, top = 6.dp, bottom = 2.dp),
-                horizontalAlignment = Alignment.Start,
             ) {
-                OnlineText(
-                    text = "音频",
-                    size = 14,
-                    weight = FontWeight.Bold,
-                    color = LocalMusicColors.current.textEmphasis,
-                )
-                Spacer(Modifier.height(4.dp))
-                Box(
-                    Modifier
-                        .size(width = 28.dp, height = 2.dp)
-                        .clip(RoundedCornerShape(1.dp))
-                        .background(LocalMusicColors.current.textEmphasis),
-                )
+                listOf("wyy", "自定义").forEachIndexed { index, label ->
+                    androidx.compose.runtime.key(index) {
+                    val selected = cloudTab == index
+                    Column(
+                        Modifier
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Tab,
+                                onClick = {
+                                    cloudTab = index
+                                    multiMode = false
+                                    selectedIds = emptySet()
+                                },
+                            )
+                            .padding(end = 22.dp, top = 8.dp, bottom = 8.dp),
+                        horizontalAlignment = Alignment.Start,
+                    ) {
+                        OnlineText(
+                            text = label,
+                            size = 14,
+                            weight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            color = if (selected) {
+                                LocalMusicColors.current.textEmphasis
+                            } else {
+                                LocalMusicColors.current.textTertiary
+                            },
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Box(
+                            Modifier
+                                .size(
+                                    width = if (label == "wyy") 28.dp else 42.dp,
+                                    height = 2.dp,
+                                )
+                                .clip(RoundedCornerShape(1.dp))
+                                .background(
+                                    if (selected) {
+                                        LocalMusicColors.current.textEmphasis
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                ),
+                        )
+                    }
+                    }
+                }
             }
             if (searchOpen) {
                 Row(
@@ -258,8 +295,10 @@ internal fun OnlineCloudPage(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     BasicTextField(
-                        value = keyword,
-                        onValueChange = { keyword = it },
+                        value = if (cloudTab == 0) keyword else customKeyword,
+                        onValueChange = {
+                            if (cloudTab == 0) keyword = it else customKeyword = it
+                        },
                         singleLine = true,
                         textStyle = TextStyle(
                             color = LocalMusicColors.current.textPrimary,
@@ -268,9 +307,13 @@ internal fun OnlineCloudPage(
                         cursorBrush = SolidColor(LocalMusicColors.current.playingRed),
                         modifier = Modifier.weight(1f),
                         decorationBox = { inner ->
-                            if (keyword.isEmpty()) {
+                            if ((if (cloudTab == 0) keyword else customKeyword).isEmpty()) {
                                 OnlineText(
-                                    text = "搜索网盘里的歌曲",
+                                    text = if (cloudTab == 0) {
+                                        "搜索网盘里的歌曲"
+                                    } else {
+                                        "搜索自定义网盘里的歌曲"
+                                    },
                                     size = 14,
                                     color = LocalMusicColors.current.textTertiary,
                                 )
@@ -278,7 +321,7 @@ internal fun OnlineCloudPage(
                             inner()
                         },
                     )
-                    if (keyword.isNotEmpty()) {
+                    if ((if (cloudTab == 0) keyword else customKeyword).isNotEmpty()) {
                         OnlineText(
                             text = "清除",
                             size = 12,
@@ -287,14 +330,24 @@ internal fun OnlineCloudPage(
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
-                                    onClick = smartisanClick { keyword = "" },
+                                    onClick = smartisanClick {
+                                        if (cloudTab == 0) keyword = "" else customKeyword = ""
+                                    },
                                 )
                                 .padding(start = 10.dp),
                         )
                     }
                 }
             }
-            when {
+            if (cloudTab == 1) {
+                Box(Modifier.weight(1f)) {
+                    WebDavCloudContent(
+                        playbackState = playbackState,
+                        onOpenSettings = onOpenWebDavSettings,
+                        keyword = customKeyword,
+                    )
+                }
+            } else when {
                 !loggedIn ->
                     OnlineStatusMessage(
                         text = "登录网易云账号后可查看你的音乐网盘",
@@ -535,7 +588,7 @@ internal fun OnlineCloudPage(
                     }
                 }
             }
-            if (multiMode) {
+            if (multiMode && cloudTab == 0) {
                 SongMultiSelectBar(
                     selectedCount = selectedIds.size,
                     totalCount = shownSongs.size,
@@ -602,7 +655,7 @@ internal fun OnlineCloudPage(
                 )
             }
         }
-        LocateCurrentFab(
+        if (cloudTab == 0) LocateCurrentFab(
             listState = listState,
             targetListIndex = currentIndex.takeIf { it >= 0 }?.plus(headerItems),
             onLocate = {

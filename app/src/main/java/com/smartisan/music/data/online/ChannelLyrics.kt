@@ -33,6 +33,25 @@ internal object ChannelLyrics {
         return fromLrclib(song)
     }
 
+    /** 自定义网盘歌：无脚本来源，按歌名+歌手走默认渠道/其他渠道/LRCLIB 匹配。 */
+    fun fetchByTitleArtist(
+        title: String,
+        artist: String,
+        durationMs: Long,
+    ): Pair<String, String>? {
+        if (title.isBlank()) return null
+        val song = ChannelSong(
+            source = "kg",
+            songMid = "",
+            name = title,
+            singer = artist,
+            durationMs = durationMs,
+        )
+        fromDefaultChannel(song)?.let { return it }
+        fromOtherChannels(song)?.let { return it }
+        return fromLrclib(song)
+    }
+
     private fun acceptable(
         song: ChannelSong,
         name: String,

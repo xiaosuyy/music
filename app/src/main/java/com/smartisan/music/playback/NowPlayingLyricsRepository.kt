@@ -77,6 +77,8 @@ internal object NowPlayingLyricsRepository {
         val lyrics = loadCoalesced(key) {
             if (isOnlineNeteaseMediaItem(mediaItem)) {
                 loadOnlineLyrics(appContext, mediaItem)
+            } else if (com.smartisan.music.data.webdav.isWebDavMediaItem(mediaItem)) {
+                loadWebDavLyrics(appContext, mediaItem)
             } else if (com.smartisan.music.data.lx.isChannelMediaItem(mediaItem)) {
                 loadChannelLyrics(appContext, mediaItem)
             } else {
@@ -106,6 +108,9 @@ internal object NowPlayingLyricsRepository {
                 // 渠道歌四级串行兜底比单接口慢，20s 易截断后进缺失冷却。
                 if (key.mediaId?.startsWith(
                         com.smartisan.music.data.lx.ChannelMediaIdPrefix,
+                    ) == true ||
+                    key.mediaId?.startsWith(
+                        com.smartisan.music.data.webdav.WebDavMediaIdPrefix,
                     ) == true
                 ) {
                     ChannelLyricsLoadTimeoutMs
@@ -125,6 +130,27 @@ internal object NowPlayingLyricsRepository {
             newLoad.cancel()
         }
         return load.await()
+    }
+
+    /** 自定义网盘歌：歌名+歌手匹配歌词（默认渠道/其他渠道/LRCLIB）。 */
+    private suspend fun loadWebDavLyrics(
+        context: Context,
+        mediaItem: MediaItem,
+    ): EmbeddedLyrics? {
+        val title = mediaItem.mediaMetadata.title?.toString().orEmpty()
+        val artist = mediaItem.mediaMetadata.artist?.toString().orEmpty()
+            .takeUnless { it == "自定义网盘" }.orEmpty()
+        val pair = withContext(Dispatchers.IO) {
+            com.smartisan.music.data.online.ChannelLyrics.fetchByTitleArtist(
+                title,
+                artist,
+                mediaItem.mediaMetadata.durationMs ?: 0L,
+            )
+        } ?: return null
+        return mergeLyricsTranslation(
+            parseEmbeddedLyricsText(pair.first, hintedByKey = true),
+            pair.second,
+        )
     }
 
     /** 渠道歌曲：脚本 lyric 竞速优先，无声明则默认渠道同曲匹配兜底（见 ChannelLyrics）。 */

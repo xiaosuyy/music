@@ -105,6 +105,9 @@ internal fun SettingsPage(
                 onAboutClick = {
                     onSecondaryPageChange(SettingsSecondaryPage.About)
                 },
+                onWebDavClick = {
+                    onSecondaryPageChange(SettingsSecondaryPage.WebDav)
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         },
@@ -239,6 +242,12 @@ internal fun SettingsPage(
                         onClose = { backFromSecondary() },
                         modifier = Modifier.fillMaxSize(),
                     )
+                SettingsSecondaryPage.WebDav ->
+                    WebDavSettingsPage(
+                        active = active,
+                        onClose = { backFromSecondary() },
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 SettingsSecondaryPage.About ->
                     AboutSettingsPage(
                         active = active,
@@ -309,5 +318,6 @@ internal enum class SettingsSecondaryPage {
     StatusBarLyrics,
     DesktopLyrics,
     Storage,
+    WebDav,
     About,
 }

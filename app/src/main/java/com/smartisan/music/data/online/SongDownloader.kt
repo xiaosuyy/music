@@ -123,16 +123,34 @@ internal object SongDownloader {
             artist.ifBlank { "未知歌手" } + " - " + title.ifBlank { "未知歌曲" },
         )
 
-        val connection = (URL(resolved.url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 60_000
-            instanceFollowRedirects = true
-            setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
-                    "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
-            )
-            resolved.headers.forEach { (key, value) -> setRequestProperty(key, value) }
+        // 手动跟随重定向：HttpURLConnection 不跟跨协议（https→http）302，
+        // 压力测试实测 3 首因此下载失败。
+        var connection: HttpURLConnection
+        var currentUrl = resolved.url
+        var redirects = 0
+        while (true) {
+            connection = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 60_000
+                instanceFollowRedirects = false
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
+                        "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
+                )
+                resolved.headers.forEach { (key, value) -> setRequestProperty(key, value) }
+            }
+            val code = connection.responseCode
+            if (code in 301..308 && code != 304) {
+                val location = connection.getHeaderField("Location")
+                connection.disconnect()
+                if (location.isNullOrBlank() || ++redirects > 5) {
+                    throw IllegalStateException("下载失败（HTTP $code）")
+                }
+                currentUrl = URL(URL(currentUrl), location).toString()
+            } else {
+                break
+            }
         }
         val tempDir = File(context.cacheDir, "download-tagging").apply { mkdirs() }
         val rawFile = File.createTempFile("raw-", ".bin", tempDir)

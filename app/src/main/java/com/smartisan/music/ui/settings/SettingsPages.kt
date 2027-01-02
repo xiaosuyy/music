@@ -70,6 +70,7 @@ internal fun SettingsRootPage(
     onPrivacyClick: () -> Unit = {},
     onStorageClick: () -> Unit = {},
     onAboutClick: () -> Unit = {},
+    onWebDavClick: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     // 简洁归类（对照参考图）：账号与安全单独卡；播放与下载/音质/通用/通知/
@@ -129,6 +130,17 @@ internal fun SettingsRootPage(
         SettingsGap()
         SettingsTextValueRow("播放与下载", null, "", RowShape.Top, onPlaybackDownloadClick)
         SettingsTextValueRow("音质", null, "", RowShape.Middle, onAudioSourceClick)
+        SettingsTextValueRow(
+            "网盘音乐登录",
+            null,
+            if (com.smartisan.music.data.webdav.WebDavStore.load(context) != null) {
+                "已挂载"
+            } else {
+                "未登录"
+            },
+            RowShape.Middle,
+            onWebDavClick,
+        )
         SettingsTextValueRow("通用", null, "", RowShape.Middle, onGeneralClick)
         SettingsTextValueRow("通知", null, "", RowShape.Middle, onNotificationsClick)
         SettingsTextValueRow("隐私与权限", null, "", RowShape.Middle, onPrivacyClick)

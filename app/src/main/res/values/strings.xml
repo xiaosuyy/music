@@ -291,6 +291,7 @@
     <string name="about_version_update">版本更新</string>
     <string name="about_auto_download">自动下载最新安装包</string>
     <string name="about_music">关于Music</string>
+    <string name="webdav_music_login">网盘音乐登录</string>
     <string name="status_bar_lyrics">状态栏歌词</string>
     <string name="desktop_lyrics">桌面歌词</string>
     <string name="use_status_bar_lyrics">使用状态栏歌词</string>

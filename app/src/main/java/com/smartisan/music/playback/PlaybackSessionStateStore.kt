@@ -49,6 +49,8 @@ internal data class PlaybackQueueSnapshotItem(
     val fee: Int = 0,
     val sourcePlaylistId: Long = 0L,
     val sourceName: String = "",
+    // 自定义网盘歌曲相对路径（重启后按此重建条目）。
+    val webDavPath: String = "",
 )
 
 internal class PlaybackSessionStateStore(private val context: Context) {
@@ -114,6 +116,7 @@ internal fun List<PlaybackQueueSnapshotItem>.encodeQueueItemsForStore(): String 
                     .put(QueueItemFeeKey, item.fee)
                     .put(QueueItemSourcePlaylistIdKey, item.sourcePlaylistId)
                     .put(QueueItemSourceNameKey, item.sourceName)
+                    .put(QueueItemWebDavPathKey, item.webDavPath)
             )
         }
     return array.toString()
@@ -169,6 +172,7 @@ private fun decodeJsonQueueItems(rawValue: String): List<PlaybackQueueSnapshotIt
                     fee = root.optInt(QueueItemFeeKey),
                     sourcePlaylistId = root.optLong(QueueItemSourcePlaylistIdKey),
                     sourceName = root.optString(QueueItemSourceNameKey),
+                    webDavPath = root.optString(QueueItemWebDavPathKey),
                 )
             )
         }
@@ -194,3 +198,4 @@ private const val QueueItemDurationMsKey = "durationMs"
 private const val QueueItemFeeKey = "fee"
 private const val QueueItemSourcePlaylistIdKey = "sourcePlaylistId"
 private const val QueueItemSourceNameKey = "sourceName"
+private const val QueueItemWebDavPathKey = "webDavPath"

@@ -243,6 +243,7 @@ internal fun NeteaseOnlinePage(
     onSecondaryChanged: (Boolean) -> Unit = {},
     onRequestedTabConsumed: () -> Unit = {},
     onShortcutAction: (MineShortcutAction) -> Unit = {},
+    onOpenWebDavSettings: () -> Unit = {},
     // 双实例常驻时只有当前层响应系统返回，不偷走其他页面的返回。
     active: Boolean = true,
 ) {
@@ -455,6 +456,7 @@ internal fun NeteaseOnlinePage(
                                 onTrackMore = { actionSong = it },
                                 onOpen = ::open,
                                 onRequestDeletePlaylist = ::confirmDeletePlaylist,
+                                onOpenWebDavSettings = onOpenWebDavSettings,
                             )
                         }
                     }
@@ -483,6 +485,7 @@ internal fun NeteaseOnlinePage(
                 onTrackMore = { actionSong = it },
                 onOpen = ::open,
                 onRequestDeletePlaylist = ::confirmDeletePlaylist,
+                onOpenWebDavSettings = onOpenWebDavSettings,
             )
         } else {
             Box(Modifier.fillMaxSize()) {
@@ -792,6 +795,7 @@ private fun OnlineTargetBody(
     onTrackMore: (NeteaseSong) -> Unit,
     onOpen: (OnlineTarget) -> Unit,
     onRequestDeletePlaylist: (Long, String) -> Unit,
+    onOpenWebDavSettings: () -> Unit = {},
 ) {
     when (target) {
         OnlineTarget.LikedSongs ->
@@ -982,6 +986,7 @@ private fun OnlineTargetBody(
                     playOnlineSongs(browser, songs, index, 0L, "我的音乐网盘")
                 },
                 onTrackMore = onTrackMore,
+                onOpenWebDavSettings = onOpenWebDavSettings,
             )
         OnlineTarget.Downloads ->
             DownloadManagerPage(onBack = onBack)
@@ -3861,6 +3866,15 @@ internal fun OnlineSearchContent(
     var channelActionSong by remember {
         mutableStateOf<com.smartisan.music.data.lx.ChannelSong?>(null)
     }
+    // 渠道结果多选（同歌单多选，底栏只有下一首/下载）。
+    var channelMultiMode by remember { mutableStateOf(false) }
+    var channelSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // 播放全部起播的渠道+关键词：上拉新页并入该队列尾部。
+    var channelPlayAllKey by remember { mutableStateOf<String?>(null) }
+    fun exitChannelMulti() {
+        channelMultiMode = false
+        channelSelectedIds = emptySet()
+    }
     val searchBrowser = LocalPlaybackBrowser.current
     val resultListState = rememberLazyListState()
     val suggestListState = rememberLazyListState()
@@ -3969,6 +3983,7 @@ internal fun OnlineSearchContent(
         if (trimmed.isEmpty()) return
         keyword = trimmed
         suggestions = null
+        exitChannelMulti()
         val selectedChannel = channel
         val seq = ++searchSeq
         scope.launch {
@@ -4052,9 +4067,22 @@ internal fun OnlineSearchContent(
                 if (failure != null && merged.size == current.size) {
                     channelHasMore = false
                 } else {
+                    val addedSongs = merged.filter { song ->
+                        current.none { it.mediaId == song.mediaId }
+                    }
                     channelSongs = merged
                     channelNextPage = pageToFetch
                     channelHasMore = hasMore
+                    // 播放全部队列跟随分页：新加载的歌并入队列尾部。
+                    if (addedSongs.isNotEmpty() &&
+                        channelPlayAllKey == selectedChannel + "|" + query
+                    ) {
+                        com.smartisan.music.data.lx.ChannelSongStore
+                            .remember(context, addedSongs)
+                        searchBrowser?.addMediaItems(
+                            addedSongs.map { it.toMediaItem() },
+                        )
+                    }
                 }
             }
             channelLoadingMore = false
@@ -4105,9 +4133,11 @@ internal fun OnlineSearchContent(
 
     // 系统返回与标题 chevron 同落点：先退子页、再清结果、最后关搜索。
     androidx.activity.compose.BackHandler(
-        enabled = subPage != null || result != null || channelSongs != null,
+        enabled = channelMultiMode || subPage != null || result != null ||
+            channelSongs != null,
     ) {
         when {
+            channelMultiMode -> exitChannelMulti()
             subPage != null -> subPage = null
             channelSongs != null -> {
                 channelSongs = null
@@ -4185,6 +4215,7 @@ internal fun OnlineSearchContent(
                         if (it.isBlank()) {
                             result = null
                             channelSongs = null
+                            exitChannelMulti()
                             failed = false
                             suggestions = null
                         }
@@ -4317,6 +4348,44 @@ internal fun OnlineSearchContent(
                 }
                 Box(Modifier.fillMaxSize()) {
                     LazyColumn(state = resultListState, modifier = Modifier.fillMaxSize()) {
+                        if (songs.isNotEmpty() && !loading && !failed) {
+                            item(key = "channel-play-all") {
+                                com.smartisan.music.ui.components.SheetPlayAllRow(
+                                    title = "播放全部",
+                                    meta = songs.size.toString() + "首" +
+                                        com.smartisan.music.ui.components
+                                            .formatTotalDuration(
+                                                songs.sumOf { it.durationMs },
+                                            ).let {
+                                                if (it.isBlank()) "" else " · " + it
+                                            },
+                                    enabled = true,
+                                    onPlayAll = {
+                                        channelPlayAllKey =
+                                            channel + "|" + keyword.trim()
+                                        playChannelSongs(songs, 0)
+                                    },
+                                ) {
+                                    com.smartisan.music.ui.components.DetailIconButton(
+                                        com.smartisan.music.ui.components
+                                            .DetailIcon.MultiSelect,
+                                        "多选",
+                                        if (channelMultiMode) {
+                                            LocalMusicColors.current.playingRed
+                                        } else {
+                                            LocalMusicColors.current.textPrimary
+                                        },
+                                        onClick = {
+                                            if (channelMultiMode) {
+                                                exitChannelMulti()
+                                            } else {
+                                                channelMultiMode = true
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
                         when {
                             loading -> item { OnlineStatusMessage(text = "正在搜索…") }
                             failed -> item {
@@ -4337,8 +4406,7 @@ internal fun OnlineSearchContent(
                                 songs,
                                 key = { index, song -> song.mediaId + "-" + index },
                             ) { index, song ->
-                                OnlineTrackRow(
-                                    index = index,
+                                OnlineDetailTrackRow(
                                     song = NeteaseSong(
                                         id = 0L,
                                         name = song.name,
@@ -4350,7 +4418,23 @@ internal fun OnlineSearchContent(
                                     playing = playbackState.mediaId == song.mediaId &&
                                         playbackState.playing,
                                     liked = false,
-                                    onClick = { playChannelSongs(songs, index) },
+                                    selectChecked = if (channelMultiMode) {
+                                        song.mediaId in channelSelectedIds
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        if (channelMultiMode) {
+                                            channelSelectedIds =
+                                                if (song.mediaId in channelSelectedIds) {
+                                                    channelSelectedIds - song.mediaId
+                                                } else {
+                                                    channelSelectedIds + song.mediaId
+                                                }
+                                        } else {
+                                            playChannelSongs(songs, index)
+                                        }
+                                    },
                                     onMoreClick = { channelActionSong = song },
                                 )
                             }
@@ -4370,18 +4454,88 @@ internal fun OnlineSearchContent(
                     }
                     LocateCurrentFab(
                         listState = resultListState,
-                        targetListIndex = currentChannelIndex.takeIf { it >= 0 },
+                        targetListIndex = currentChannelIndex.takeIf { it >= 0 }
+                            ?.plus(1),
                         onLocate = {
                             if (currentChannelIndex >= 0) {
                                 scope.locateToListIndex(
-                                    resultListState, currentChannelIndex,
+                                    resultListState, currentChannelIndex + 1,
                                 ) {}
                             }
                         },
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 16.dp, bottom = 70.dp),
+                            .padding(
+                                end = 16.dp,
+                                bottom = if (channelMultiMode) 118.dp else 70.dp,
+                            ),
                     )
+                    if (channelMultiMode) {
+                        SongMultiSelectBar(
+                            selectedCount = channelSelectedIds.size,
+                            totalCount = songs.size,
+                            onSelectAll = {
+                                channelSelectedIds =
+                                    if (channelSelectedIds.size >= songs.size) {
+                                        emptySet()
+                                    } else {
+                                        songs.map { it.mediaId }.toSet()
+                                    }
+                            },
+                            onDone = { exitChannelMulti() },
+                            onPlayNext = {
+                                val chosen = songs.filter {
+                                    it.mediaId in channelSelectedIds
+                                }
+                                val browser = searchBrowser
+                                if (browser == null) {
+                                    showOnlineToast(context, "播放器未就绪")
+                                } else if (chosen.isNotEmpty()) {
+                                    com.smartisan.music.data.lx.ChannelSongStore
+                                        .remember(context, chosen)
+                                    val items = chosen.map { it.toMediaItem() }
+                                    if (browser.mediaItemCount == 0) {
+                                        browser.setMediaItems(items)
+                                        browser.prepare()
+                                        browser.play()
+                                    } else {
+                                        browser.addMediaItems(
+                                            browser.currentMediaItemIndex + 1,
+                                            items,
+                                        )
+                                    }
+                                    showOnlineToast(
+                                        context,
+                                        "已将 " + chosen.size + " 首加入下一首播放",
+                                    )
+                                    exitChannelMulti()
+                                }
+                            },
+                            onAddToPlaylist = null,
+                            onDownload = {
+                                val chosen = songs.filter {
+                                    it.mediaId in channelSelectedIds
+                                }
+                                if (chosen.isNotEmpty()) {
+                                    val added = com.smartisan.music.data.online
+                                        .DownloadManager
+                                        .enqueueChannel(context, chosen)
+                                    showOnlineToast(
+                                        context,
+                                        if (added > 0) {
+                                            "已加入下载队列 " + added +
+                                                " 首，可在「我的-下载」查看进度"
+                                        } else {
+                                            "所选歌曲已下载或已在下载队列中，未重复下载"
+                                        },
+                                    )
+                                    exitChannelMulti()
+                                }
+                            },
+                            onDelete = null,
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        )
+                    }
                 }
             }
             result != null || loading || failed -> {

@@ -327,7 +327,7 @@ internal fun SongMultiSelectBar(
     onSelectAll: () -> Unit,
     onDone: () -> Unit,
     onPlayNext: () -> Unit,
-    onAddToPlaylist: () -> Unit,
+    onAddToPlaylist: (() -> Unit)?,
     onDownload: () -> Unit,
     onDelete: (() -> Unit)?,
     modifier: Modifier = Modifier,
@@ -395,10 +395,12 @@ internal fun SongMultiSelectBar(
                 DetailIcon.Next, "下一首播放", selectedCount > 0, onPlayNext,
                 Modifier.weight(1f),
             )
-            MultiSelectAction(
-                DetailIcon.Collect, "收藏到歌单", selectedCount > 0, onAddToPlaylist,
-                Modifier.weight(1f),
-            )
+            if (onAddToPlaylist != null) {
+                MultiSelectAction(
+                    DetailIcon.Collect, "收藏到歌单", selectedCount > 0, onAddToPlaylist,
+                    Modifier.weight(1f),
+                )
+            }
             MultiSelectAction(
                 DetailIcon.Download, "下载", selectedCount > 0, onDownload,
                 Modifier.weight(1f),
